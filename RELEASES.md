@@ -4,6 +4,28 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 3.6
+
+Healer and Backline modes, two-part triggers, Rebuff Now, map and group window upgrades,
+and a Plugins menu. Drop-in update from 3.5; nothing changes how your characters play
+until you turn it on.
+
+- **New modes and targets:** Assist Healer, Main Tank selection, None, group members and
+  group pets as casting targets (bjstrange).
+- **Triggers:** secondary triggers with And / Or, my HP >=, my Mana >=, lost aggro, AA cast
+  counts and Summon Fireworks (bjstrange).
+- **Buffs:** Rebuff Now (`/ac rebuffnow`), no rebuffs into Suppression Field, optional puller
+  pause while an Assist box rebuffs (bjstrange).
+- **Map and group window:** player markers and names, click to target, Z limits, mana
+  bars, live Triune status and FG buttons (bjstrange). Shift+F for map Follow is optional.
+- **Settings -> Newer Behaviors:** twelve options, all off, for changes that replace an
+  older routine (buffs only out of combat, combat target lock, /mem memorizing, melee
+  distance on large mobs and more). Off plays exactly like 3.5.
+- **Plugins menu:** one Plugins button lists every plugin window and script (the old button
+  row is a setting).
+- **Look:** an animated Triune blues gradient behind the main window header (can be turned off).
+- **Off by default:** auto-start on load, puller pause requests and /bc announcements.
+
 ## 3.5
 
 Cure and buff targeting fixes, and rebuilt navigation meshes for the LDoN adventure zones.
