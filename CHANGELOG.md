@@ -1,6 +1,9 @@
 # Triune AutoCombat Change Log
 
 
+## 2026-11-28
+- Fixed the script ending ("attempt to call field 'X'") on the first mouse click with the group window open on older MacroQuest builds. On those builds the group window FG buttons turn themselves off and say so once in chat.
+
 ## 2026-11-27
 Combat and targeting
 - Improved Assist Chase navigation and melee positioning.

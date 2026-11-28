@@ -5052,6 +5052,7 @@ do
     runtime.fireworkAA = real('fireworkAA')
     runtime.firstCombatXtargetId = real('firstCombatXtargetId')
     runtime.groupForegroundMouse = real('groupForegroundMouse')
+    runtime.groupForegroundScan = real('groupForegroundScan')
     runtime.groupForegroundTick = real('groupForegroundTick')
     runtime.groupWindowLabel = real('groupWindowLabel')
     runtime.hasSuppressionField = real('hasSuppressionField')
@@ -5096,6 +5097,7 @@ do
     runtime.fireworkAA = real('fireworkAA')
     runtime.firstCombatXtargetId = real('firstCombatXtargetId')
     runtime.groupForegroundMouse = real('groupForegroundMouse')
+    runtime.groupForegroundScan = real('groupForegroundScan')
     runtime.groupForegroundTick = real('groupForegroundTick')
     runtime.groupWindowLabel = real('groupWindowLabel')
     runtime.hasSuppressionField = real('hasSuppressionField')
@@ -22879,6 +22881,53 @@ do
     drawGrad('main')
     assert_eq(#rects, 1, 'Suite 121: gradient off draws nothing')
     assert_true(src:find("Animated header gradient##uiGradient", 1, true) ~= nil, 'Suite 121: Settings has the gradient option')
+end
+
+-- Suite 122: group window FG buttons never end the script (older MacroQuest: button.X is nil)
+do
+    print('--- Suite 122: FG button scan is protected ---')
+    local function callable(t, v) return setmetatable(t, { __call = function() return v end }) end
+    local function fn(v) return function() return v end end
+    local function makeEnv(oldBuild)
+        local printed = {}
+        local R = { triuneInGame = fn(true) }
+        local window = callable({
+            Open = fn(true), X = fn(100), Y = fn(200),
+            Child = function(name)
+                local slot = tonumber(name:match('(%d)$'))
+                if oldBuild then return callable({}, true) end -- exists, but no X/Y/Width/Height members
+                return callable({ X = fn(10), Y = fn(20 + 32 * slot), Width = fn(40), Height = fn(20) }, true)
+            end,
+        }, true)
+        local env = {
+            runtime = R, printed = printed, print = function(m) printed[#printed + 1] = m end,
+            mq = { TLO = { MacroQuest = { Foreground = fn(true) }, Window = function() return window end,
+                           Group = { Member = function(slot) return { Name = fn('Box' .. slot) } end } },
+                   gettime = fn(1000) },
+            ImGui = { IsMouseClicked = fn(true), IsMouseReleased = fn(false), GetMousePosVec = function() return { x = 115, y = 255 } end },
+        }
+        R.groupForegroundScan = loadFunc(src, 'groupForegroundScan', env)
+        R.groupForegroundMouse = loadFunc(src, 'groupForegroundMouse', env)
+        return env, R
+    end
+    local env, R = makeEnv(false)
+    R.groupForegroundMouse()
+    assert_eq(R.groupForegroundPress and R.groupForegroundPress.slot, 1, 'Suite 122: a click on the first FG button is registered')
+    assert_eq(R.groupForegroundPress and R.groupForegroundPress.name, 'Box1', 'Suite 122: the press names that group member')
+    assert_eq(#env.printed, 0, 'Suite 122: nothing is printed on a build that works')
+    assert_true(R.groupForegroundOff == nil, 'Suite 122: FG buttons stay on')
+
+    env, R = makeEnv(true)
+    local ok = pcall(R.groupForegroundMouse)
+    assert_true(ok, 'Suite 122: an older build does not raise out of the frame callback')
+    assert_true(R.groupForegroundOff == true, 'Suite 122: FG buttons turn off after the failure')
+    assert_eq(#env.printed, 1, 'Suite 122: the player is told once')
+    assert_true(tostring(env.printed[1]):find('FG buttons are off', 1, true) ~= nil, 'Suite 122: the message says what was turned off')
+    ok = pcall(R.groupForegroundMouse)
+    assert_true(ok and #env.printed == 1, 'Suite 122: later clicks are silent and do not raise')
+    local raw = pcall(R.groupForegroundScan)
+    assert_true(raw == false, 'Suite 122: the unprotected scan is what fails on that build')
+    assert_true(src:find("mq.imgui.init('TriuneGroupForeground', runtime.groupForegroundMouse)", 1, true) ~= nil, 'Suite 122: the frame callback is the protected function')
 end
 
 print(string.format('\n=== Results: %d passed, %d failed ===', pass, fail))

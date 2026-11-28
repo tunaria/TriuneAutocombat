@@ -28970,7 +28970,21 @@ function runtime.checkPullerIdleEmail()
 end
 
 -- Native push buttons: capture real mouse edges in the ImGui frame callback.
+-- An error raised inside an ImGui frame callback ends the whole script, and older
+-- MacroQuest builds cannot read a group window button's position (button.X is nil there:
+-- "attempt to call field 'X'" on the first click). So the scan runs protected, and a
+-- failure turns the FG buttons off for the session with one chat line.
 function runtime.groupForegroundMouse()
+    if runtime.groupForegroundOff then return end
+    local ok, err = pcall(runtime.groupForegroundScan)
+    if not ok then
+        runtime.groupForegroundOff = true
+        runtime.groupForegroundPress = nil
+        print('[Triune] Group window FG buttons are off for this session: this MacroQuest build cannot read their position (' .. tostring(err) .. ')')
+    end
+end
+
+function runtime.groupForegroundScan()
     if not runtime.triuneInGame() or not mq.TLO.MacroQuest.Foreground() then
         runtime.groupForegroundPress = nil
         return
