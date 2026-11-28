@@ -141,7 +141,7 @@ local MODES = {
     PRIMARY       = { 'Manual', 'Puller', 'Assist' },
     SUBMODES      = {
         Puller = { 'Hunt', 'Camp' },
-        Assist = { 'Chase', 'Camp', 'Backline' },
+        Assist = { 'Chase', 'Camp', 'Backline', 'Healer' },
     },
     PULL_STYLES   = { 'Melee', 'Spell', 'Pet', 'Ranged' },
     PULL_CON_LIST = {
@@ -151,7 +151,7 @@ local MODES = {
     DESC          = {
         Manual = 'Fights your current or acquired target automatically. Does not roam.',
         Puller = 'Pulling & hunting engine. Hunt roams and solo-kills; Camp pulls mobs back to set camp.',
-        Assist = 'Assists the Main Assist. Chase follows MA; Camp holds camp spot; Backline is ranged/caster support.',
+        Assist = 'Assists the Main Assist. Chase follows MA; Camp holds camp spot; Backline is ranged/caster support; Healer stays back without auto-targeting enemies.',
     },
     SUB_DESC      = {
         ['Puller:Hunt']     = 'Roams within search radius looking for valid mobs and kills them on the spot.',
@@ -159,6 +159,7 @@ local MODES = {
         ['Assist:Chase']    = 'Follows Main Assist everywhere and assists on MA target.',
         ['Assist:Camp']     = 'Holds set camp position and assists MA on MA target, returning to camp when idle.',
         ['Assist:Backline'] = 'Ranged/caster support; assists MA without moving to melee range.',
+        ['Assist:Healer']   = 'Backline healing support; does not automatically target enemies.',
     },
 }
 
@@ -205,7 +206,7 @@ local function sanitizeModeConfig(c)
     if c.mode == 'Puller' then
         if c.submode ~= 'Hunt' and c.submode ~= 'Camp' then c.submode = 'Hunt' end
     elseif c.mode == 'Assist' then
-        if c.submode ~= 'Chase' and c.submode ~= 'Camp' and c.submode ~= 'Backline' then c.submode = 'Chase' end
+        if c.submode ~= 'Chase' and c.submode ~= 'Camp' and c.submode ~= 'Backline' and c.submode ~= 'Healer' then c.submode = 'Chase' end
     else
         c.submode = 'Hunt'
     end
@@ -213,6 +214,8 @@ local function sanitizeModeConfig(c)
     if c.assist_self_defense == nil then c.assist_self_defense = true end
     if c.assist_behind == nil then c.assist_behind = true end
     if c.auto_group_rez == nil then c.auto_group_rez = false end
+    if c.auto_inventory_cursor == nil then c.auto_inventory_cursor = true end
+    if c.request_puller_pause_rebuffs == nil then c.request_puller_pause_rebuffs = true end
     if c.hunter_z_plane == nil then c.hunter_z_plane = 15 end
     if c.hunter_z == nil then c.hunter_z = 75 end
 
@@ -306,6 +309,8 @@ local function sanitizeModeConfig(c)
     -- MQ2AAspend delegation is gone; drop the keys old loadouts still carry.
     c.auto_aa_delegate_aaspend = nil
     c.auto_aa_aaspend_mode = nil
+    if c.stick_uw == nil then c.stick_uw = false end
+    if c.face_nolook == nil then c.face_nolook = false end
     if c.downtime_buffing == nil then c.downtime_buffing = true end
     if c.pause_on_zone == nil then c.pause_on_zone = true end
     if c.combat_style ~= 'Melee' and c.combat_style ~= 'Ranged' and c.combat_style ~= 'Spell' then
@@ -320,6 +325,8 @@ local function sanitizeModeConfig(c)
     if type(c.status_collapsed) ~= 'table' then c.status_collapsed = {} end
 
     if c.ma_id == nil then c.ma_id = 0 end
+    if c.mt_id == nil then c.mt_id = 0 end
+    if c.mt_name == nil then c.mt_name = '' end
     if type(c.custom_ma_list) ~= 'table' then c.custom_ma_list = {} end
 
     if type(c.pull_con_filter) ~= 'table' then
@@ -343,6 +350,8 @@ local function defaultCtrl()
         submode              = 'Hunt',
         manual_auto_xtarget  = true,
         manual_stick         = true,
+        face_nolook         = false,
+        stick_uw            = false,
         manual_auto_nav      = false,
         pull_style           = 'Melee',
         pull_spell           = '',
@@ -357,11 +366,16 @@ local function defaultCtrl()
         los_face_only        = false,
         ma_name              = '',
         ma_id                = 0,
+        mt_name              = '',
+        mt_id                = 0,
         custom_ma_list       = {},
         assist_at            = 98,
         assist_self_defense  = true,
         assist_behind        = true,
         auto_group_rez       = false,
+        auto_inventory_cursor = true,
+        request_puller_pause_rebuffs = true,
+        email_when_stuck = false,
         chase                = true,
         chase_dist           = 15,
         automem              = true,
@@ -527,6 +541,7 @@ local function defaultCtrl()
         waypoint_default_roam    = false,
         use_waypoints            = false,
         waypoint_radius          = 20,
+        waypoint_clear_wait      = 0, -- seconds to pause after reaching/clearing a waypoint (0-30)
         waypoint_scan_radius     = 100,
         waypoint_direction       = 1,
         waypoint_loop            = false,
@@ -573,6 +588,11 @@ local function defaultCtrl()
     }
 end
 ctrl = defaultCtrl()
+
+-- Centralized /face fast command prefix for every combat and navigation call.
+local function faceFastPrefix()
+    return ctrl.face_nolook and '/face fast nolook' or '/face fast'
+end
 sanitizeModeConfig(ctrl)
 
 -- Runtime & state management tables
@@ -683,13 +703,19 @@ end
 
 function runtime.spellIndicesForPass(gems, priorityPass)
     local ordered, indices = {}, {}
-    for i, g in ipairs(gems or {}) do
+    for i, g in pairs(gems or {}) do
         if type(g) == 'table' and g.spell and g.spell ~= '' and runtime.isHealAction(g.spell, g.target, g) then
             table.insert(ordered, 1, i)
         else
             table.insert(ordered, i)
         end
     end
+    table.sort(ordered, function(a, b)
+        local ah = runtime.isHealAction(gems[a].spell, gems[a].target, gems[a])
+        local bh = runtime.isHealAction(gems[b].spell, gems[b].target, gems[b])
+        if ah ~= bh then return ah end
+        return a < b
+    end)
     for _, i in ipairs(ordered) do
         if type(gems[i]) == 'table' and (gems[i].priority_before_clickies == true) == priorityPass then
             indices[#indices + 1] = i
@@ -781,6 +807,14 @@ local pursuit = {
     climbingUntil = 0
 }
 
+function runtime.stickCommand(format, ...)
+    mq.cmdf(format .. (ctrl.stick_uw and ' uw' or ''), ...)
+end
+
+function runtime.traceMoveStop(command)
+    mq.cmd(command)
+end
+
 local stuckState = {
     checkAt = 0,
     lastX = 0,
@@ -799,17 +833,57 @@ function runtime.trioHasPetClass()
 end
 
 local COMBO_OPTIONS = {
-    FRIENDLY = { 'Myself', 'Main Assist', 'Tank', 'Lowest-HP Ally', 'Me, then Group', 'Group, then Me', 'Whole Group', 'Pet' },
+    FRIENDLY = { 'Myself', 'Main Assist', 'Tank', 'Lowest-HP Ally', 'Me, then Group', 'Group, then Me', 'Whole Group', 'Pet', 'Group Pets' },
     ENEMY    = { 'Current Target', 'Assist Target', 'Nearest Add', 'Unmezzed Add', 'All Enemies' },
-    TARGETS  = {},
-    WHENS    = { 'HP <=', 'target HP <=', 'target HP between', 'my HP <=', 'my Mana <=', 'missing buff', 'missing pet',
-        'has Poison', 'has Disease', 'has Poison/Disease', 'has Curse', 'has Corruption', 'Aggro on Me', 'my Aggro >=',
+    TARGETS  = { 'None' },
+    WHENS    = { 'HP <=', 'target HP <=', 'target HP between', 'my HP <=', 'my HP >=', 'my Mana <=', 'my Mana >=', 'missing buff', 'missing pet',
+        'has Poison', 'has Disease', 'has Poison/Disease', 'has Curse', 'has Corruption', 'Aggro on Me', 'Lost Aggro', 'my Aggro >=',
         'ally is Dead', 'add is loose', 'twist while fighting', 'in combat',
         'always' }
 }
 do
     for _, t in ipairs(COMBO_OPTIONS.FRIENDLY) do COMBO_OPTIONS.TARGETS[#COMBO_OPTIONS.TARGETS + 1] = 'F: ' .. t end
     for _, t in ipairs(COMBO_OPTIONS.ENEMY) do COMBO_OPTIONS.TARGETS[#COMBO_OPTIONS.TARGETS + 1] = 'E: ' .. t end
+end
+
+-- Refresh named group targets for both spell and AA dropdowns. Keep selected
+-- names even when a member temporarily zones or leaves the group.
+local groupTargetCache = { at = 0 }
+local function refreshGroupTargetOptions()
+    local now = os.clock()
+    if now - groupTargetCache.at < 1 then return end
+    groupTargetCache.at = now
+    local opts = { 'None' }
+    for _, v in ipairs(COMBO_OPTIONS.FRIENDLY) do opts[#opts + 1] = 'F: ' .. v end
+    local seen = {}
+    pcall(function()
+        local count = tonumber(mq.TLO.Group.Members()) or 0
+        for i = 1, count do
+            local m = mq.TLO.Group.Member(i)
+            local name = m and m.Name() or nil
+            if name and name ~= '' and not seen[name:lower()] then
+                seen[name:lower()] = true
+                opts[#opts + 1] = 'F: Group Member: ' .. name
+            end
+        end
+    end)
+    for _, v in ipairs(COMBO_OPTIONS.ENEMY) do opts[#opts + 1] = 'E: ' .. v end
+    -- Preserve any configured group member who is temporarily absent.
+    local function retain(entries)
+        for _, entry in ipairs(entries or {}) do
+            local tok = entry and entry.target
+            if type(tok) == 'string' and tok:match('^F: Group Member: ') then
+                local found = false
+                for _, opt in ipairs(opts) do if opt == tok then found = true; break end end
+                if not found then opts[#opts + 1] = tok end
+            end
+        end
+    end
+    if loadout then
+        retain(loadout.gems)
+        retain(loadout.aas)
+    end
+    COMBO_OPTIONS.TARGETS = opts
 end
 
 -- ============================================================================
@@ -1167,6 +1241,19 @@ local function isGemMatching(slotOrName, targetSpellName)
     return false
 end
 
+-- Granted firework AA may report rank zero or be exposed only by global AA data.
+function runtime.fireworkAA()
+    local id = 0
+    local aa = mq.TLO.Me.AltAbility('Alternately Advanced Fireworks')
+    pcall(function() id = tonumber(aa.ID()) or 0 end)
+    if id <= 0 then
+        aa = mq.TLO.AltAbility('Alternately Advanced Fireworks')
+        pcall(function() id = tonumber(aa.ID()) or 0 end)
+    end
+    if id > 0 then return aa, id end
+    return nil, 0
+end
+
 function runtime.hasAA(nm)
     if not nm or nm == "" or tonumber(nm) ~= nil then return false end
     if type(nm) == 'string' then nm = nm:match('^%s*(.-)%s*$') end
@@ -1177,7 +1264,11 @@ function runtime.hasAA(nm)
         return runtime.hasAACache[nm].val
     end
     local ok, res = pcall(function() return mq.TLO.Me.AltAbility(nm).Rank() end)
-    local hasIt = (ok and res ~= nil and res > 0)
+    local hasIt = (ok and (tonumber(res) or 0) > 0)
+    if nm == 'Alternately Advanced Fireworks' and not hasIt then
+        local _, id = runtime.fireworkAA()
+        hasIt = id > 0
+    end
     runtime.hasAACache[nm] = { val = hasIt, time = now }
     return hasIt
 end
@@ -1569,6 +1660,51 @@ local function isSpawnMyPet(s_or_id)
     return isMine
 end
 
+-- MQ2Pets is authoritative for manually assigned caster classes. Read each
+-- pet by numeric collection position, not by class (class names can repeat).
+-- Keep this as a runtime method to avoid another main-chunk local in this file.
+function runtime.syncMQ2PetsAssignments()
+    local now = os.clock()
+    if petState.lastMQ2PetsSyncAt and now - petState.lastMQ2PetsSyncAt < 0.25 then return true end
+    petState.lastMQ2PetsSyncAt = now
+    local count = 0
+    local ok = pcall(function() count = tonumber(mq.TLO.Pets.Count()) or 0 end)
+    if not ok then return false end -- plugin not loaded
+
+    local assignments = {}
+    local byClass = {}
+    for i = 1, count do
+        pcall(function()
+            local pet = mq.TLO.Pets(i)
+            local id = tonumber(pet.ID()) or 0
+            local caster = pet.CasterClass()
+            local cls = toCanonicalClassAbbr(caster)
+            if id > 0 and cls and petState.PET_CLASSES[cls] then
+                assignments[id] = cls
+                -- An ambiguous class must not arbitrarily select one pet.
+                if byClass[cls] then byClass[cls] = false else byClass[cls] = id end
+            end
+        end)
+    end
+
+    petState.mq2petsAssignments = assignments
+    -- Drop stale/incorrect class associations when MQ2Pets has an assignment.
+    for cls, id in pairs(petState.myPets) do
+        if assignments[id] and assignments[id] ~= cls then
+            petState.myPets[cls] = nil
+        end
+    end
+    for cls, id in pairs(byClass) do
+        if id and isSpawnAlive(id) then
+            for other, oldId in pairs(petState.myPets) do
+                if oldId == id and other ~= cls then petState.myPets[other] = nil end
+            end
+            petState.myPets[cls] = id
+        end
+    end
+    return true
+end
+
 -- Which class currently tracks this spawn ID (nil when untracked).
 local function petTrackedCls(id)
     if not id or id <= 0 then return nil end
@@ -1615,6 +1751,8 @@ end
 -- reconcile guess never poisons ctrl.pet_names.
 local function trackPet(cls, id, learnName)
     if not cls or not id or id <= 0 then return end
+    local assigned = petState.mq2petsAssignments and petState.mq2petsAssignments[id]
+    if assigned and assigned ~= cls then return end
     for c, pid in pairs(petState.myPets) do
         if pid == id and c ~= cls then petState.myPets[c] = nil end
     end
@@ -1742,6 +1880,9 @@ function runtime.detectPetClassFromSpawn(s)
         cname = string.lower(s.CleanName() or '')
         race = string.lower(s.Race() or '')
     end)
+    local id = tonumber(s.ID()) or 0
+    local assigned = petState.mq2petsAssignments and petState.mq2petsAssignments[id]
+    if assigned then return assigned end
     local learned = petClsForName(cname)
     if learned then return learned end
     if cname:find('warder', 1, true) then return 'Bst' end
@@ -1779,6 +1920,7 @@ local function reconcilePets(quiet)
     local now = os.clock()
     if quiet and (now - (petState.lastReconcileAt or 0)) < 0.5 then return end
     petState.lastReconcileAt = now
+    runtime.syncMQ2PetsAssignments()
 
     local petClassList = {}
     for _, c in ipairs(myClasses) do
@@ -1843,6 +1985,7 @@ local function getMultiPetList()
     local seenIds = {}
     local seenNames = {}
 
+    runtime.syncMQ2PetsAssignments()
     prunePetTracking(true)
     local allLivingPets = getAllMyPets()
     local mePetId = 0
@@ -1946,6 +2089,7 @@ end
 -- produced, and keeps Me.Pet changes (dismiss / new pet) in the tracking table.
 local function updatePetTracking()
     local now = os.clock()
+    runtime.syncMQ2PetsAssignments()
     prunePetTracking()
     local sp = petState.summonPending
     if sp then
@@ -2447,7 +2591,7 @@ end
 -- the chat wording.
 local function markSung(key, cls)
     if type(runtime.sungBuffs[key]) ~= 'table' then
-        runtime.sungBuffs[key] = { at = os.clock(), seen = false, other = (cls ~= 'Brd') or nil }
+        runtime.sungBuffs[key] = { at = os.clock(), wallAt = os.time(), seen = false, other = (cls ~= 'Brd') or nil }
     end
 end
 
@@ -2542,13 +2686,13 @@ local function stopMoving()
     if navLoaded() then
         local navActive = false
         pcall(function() navActive = mq.TLO.Navigation.Active() or false end)
-        if navActive then pcall(function() mq.cmd('/nav stop') end) end
+        if navActive then pcall(function() runtime.traceMoveStop('/nav stop') end) end
     end
     if stickLoaded() then
         local stickActive = false
         pcall(function() stickActive = (mq.TLO.Stick.Active() or mq.TLO.Stick.Status() == 'ON') or false end)
         if stickActive then
-            pcall(function() mq.cmd('/stick off') end)
+            pcall(function() runtime.traceMoveStop('/stick off') end)
         end
     end
     pcall(function()
@@ -2565,6 +2709,13 @@ local function stopMoving()
     pursuit.lastNavTargetId = 0
     pursuit.lastNavLoc = nil
     pursuit.lastStickDist = 0
+    pursuit.chaseDistanceId = nil
+    pursuit.chaseDistanceNav = false
+    pursuit.chaseStickTargetId = 0
+    pursuit.chaseStickProgressDist = nil
+    pursuit.chaseStickProgressAt = nil
+    pursuit.chaseStickRecoveryCount = 0
+    pursuit.approachMode = nil
     pursuit.lastBehindStickDist = 0
     pursuit.lastFrontStickDist = 0
     pursuit.meshRecoverId = 0
@@ -2591,7 +2742,7 @@ function runtime.stopMovementForCast(cls, spell)
         local navActive = false
         pcall(function() navActive = mq.TLO.Navigation.Active() or false end)
         if navActive then
-            pcall(function() mq.cmd('/nav stop') end)
+            pcall(function() runtime.traceMoveStop('/nav stop') end)
             pursuit.id = 0
             pursuit.lastNavTargetId = 0
             pursuit.lastNavLoc = nil
@@ -3120,16 +3271,142 @@ function runtime.pruneXtOverrides()
     end
 end
 
+-- Short per-target mez guard. A cast announcement is an attempt, not proof
+-- that the spell landed. Entries expire automatically after two seconds.
+function runtime.isPendingMez(id)
+    local pending = runtime.pendingMez and runtime.pendingMez[tonumber(id) or 0]
+    return pending ~= nil and os.clock() < pending.untilAt
+end
+
+function runtime.isMezSpell(name)
+    if not name or name == '' then return false end
+    local isMez = false
+    pcall(function()
+        local spell = mq.TLO.Spell(name)
+        if spell and spell() then
+            for slot = 1, 12 do
+                if tonumber(spell.Attrib(slot)()) == 31 then isMez = true; break end
+            end
+        end
+    end)
+    return isMez
+end
+
+function runtime.noteMezAttempt(name, id, source)
+    id = tonumber(id) or 0
+    if id <= 0 or not runtime.isMezSpell(name) then return end
+    runtime.pendingMez = runtime.pendingMez or {}
+    runtime.pendingMez[id] = { spell = name, untilAt = os.clock() + 2.0 }
+    local targetName = tostring(id)
+    pcall(function()
+        local sp = mq.TLO.Spawn(id)
+        if sp and sp() then targetName = tostring(sp.CleanName() or id) end
+    end)
+    print(string.format('[Triune Mez] %s attempt: %s on %s (#%d); pending 2s; SPA31 active=%s',
+        source or 'Cast', tostring(name), targetName, id, tostring(runtime.npcHasMezEffect(id))))
+end
+
+-- Only broadcast a landed mez when SPA 31 appears on the intended NPC.
+-- Casting completion alone is not proof that the spell landed.
+function runtime.queueMezLandedAnnouncement(entry, name, id)
+    id = tonumber(id) or 0
+    if ctrl.bc_announcements_enabled == false or not entry or entry.bca ~= true or id <= 0 or not runtime.isMezSpell(name) then return end
+    runtime.mezLandedAnnouncements = runtime.mezLandedAnnouncements or {}
+    local targetName = tostring(id)
+    pcall(function()
+        local sp = mq.TLO.Spawn(id)
+        if sp and sp() then targetName = tostring(sp.CleanName() or sp.Name() or id) end
+    end)
+    runtime.mezLandedAnnouncements[id] = {
+        spell = tostring(name), name = targetName,
+        started = os.clock(), expires = os.clock() + 6,
+        wasMezzed = runtime.npcHasMezEffect(id),
+    }
+end
+
+function runtime.checkMezLandedAnnouncements()
+    local queue = runtime.mezLandedAnnouncements
+    if not queue then return end
+    for id, item in pairs(queue) do
+        if os.clock() > item.expires then
+            queue[id] = nil
+        elseif ctrl.bc_announcements_enabled == false then
+            queue[id] = nil
+        elseif not item.wasMezzed and runtime.npcHasMezEffect(id) then
+            local targetName = tostring(item.name):gsub('[\r\n;]', ' ')
+            local spellName = tostring(item.spell):gsub('[\r\n;]', ' ')
+            mq.cmdf('/bc %s (%d) has been mezzed by %s', targetName, id, spellName)
+            queue[id] = nil
+        end
+    end
+end
+
+function runtime.noteMezResult(name, id, result)
+    id = tonumber(id) or 0
+    local pending = runtime.pendingMez and runtime.pendingMez[id]
+    if not pending then return end
+    if name and name ~= '' and name ~= pending.spell then return end
+    if tostring(result):find('failed', 1, true) == 1 then runtime.pendingMez[id] = nil end
+    print(string.format('[Triune Mez] %s: %s on #%d; SPA31 active=%s',
+        tostring(result), tostring(pending.spell), id, tostring(runtime.npcHasMezEffect(id))))
+end
+
+-- Detect mesmerize by SPA 31 on the actual buffs visible on an NPC.
+-- Cache per main-loop tick because several trigger checks can scan XTarget.
+function runtime.npcHasMezEffect(id)
+    id = tonumber(id) or 0
+    if id <= 0 then return false end
+    local cache = runtime.npcMezEffectCache
+    if not cache or cache.tick ~= runtime.tickSerial then
+        cache = { tick = runtime.tickSerial, results = {} }
+        runtime.npcMezEffectCache = cache
+    end
+    if cache.results[id] ~= nil then return cache.results[id] end
+    local found = false
+    local function inspectBuffs(owner)
+        if not owner then return end
+        for slot = 1, 97 do
+            local spellId = 0
+            pcall(function()
+                local buff = owner.Buff(slot)
+                if buff then spellId = tonumber(buff.ID()) or 0 end
+            end)
+            if spellId > 0 then
+                local sp = mq.TLO.Spell(spellId)
+                for effectSlot = 1, 12 do
+                    local attrib = nil
+                    pcall(function() attrib = tonumber(sp.Attrib(effectSlot)()) end)
+                    if attrib == 31 then found = true; return end
+                end
+            end
+        end
+    end
+    if (tonumber(mq.TLO.Target.ID()) or 0) == id then
+        inspectBuffs(mq.TLO.Target)
+    else
+        inspectBuffs(mq.TLO.Spawn(id))
+    end
+    cache.results[id] = found
+    return found
+end
+
 function runtime.findFirstNPCXtarget(unmezzedOnly, isIgnoredFn, isUnreachableFn, maxDist, maxZ, isBuffActiveFn)
     maxDist = maxDist or (ctrl and ctrl.xtar_nav_dist) or 150
     -- A forced spawn (Extended Target window) wins over every distance / HP
     -- rule while it is a live hostile we can path to.
     local forceId = runtime.xtForceId or 0
-    if forceId > 0 and isHostileTarget(forceId) and (not isUnreachableFn or not isUnreachableFn(forceId)) then
+    if forceId > 0 and isHostileTarget(forceId) and (not isUnreachableFn or not isUnreachableFn(forceId))
+        and (not unmezzedOnly or (forceId ~= (runtime.maTargetId and runtime.maTargetId() or nil)
+            and not runtime.npcHasMezEffect(forceId) and not runtime.isPendingMez(forceId))) then
         return forceId
     end
+    -- A mez add must never be the Main Assist's active kill target.
+    local maTarget = nil
+    if unmezzedOnly and runtime.maTargetId then
+        maTarget = runtime.maTargetId()
+    end
     local myZ = mq.TLO.Me.Z() or 0
-    local chosenId, lowestHp = nil, 101
+    local chosenId, selectedHp = nil, nil
     pcall(function()
         local slots = mq.TLO.Me.XTargetSlots() or 13
         for i = 1, slots do
@@ -3149,10 +3426,14 @@ function runtime.findFirstNPCXtarget(unmezzedOnly, isIgnoredFn, isUnreachableFn,
                             and zOk
                             and (not isIgnoredFn or not isIgnoredFn(cname))
                             and (not isUnreachableFn or not isUnreachableFn(id)) then
-                            if not unmezzedOnly or not (isBuffActiveFn and isBuffActiveFn(id, 'Mez')) then
+                            if not unmezzedOnly or (id ~= maTarget and not runtime.npcHasMezEffect(id) and not runtime.isPendingMez(id)) then
                                 local hp = s.PctHPs() or 100
-                                if hp < lowestHp then
-                                    lowestHp = hp
+                                -- Mez adds: prioritize the highest-HP eligible enemy.
+                                -- Other XTarget selection retains lowest-HP priority.
+                                if selectedHp == nil
+                                    or (unmezzedOnly and hp > selectedHp)
+                                    or (not unmezzedOnly and hp < selectedHp) then
+                                    selectedHp = hp
                                     chosenId = id
                                 end
                             end
@@ -3809,7 +4090,8 @@ local function clearTarget()
 end
 runtime.clearTarget = clearTarget
 
-local function clearCursor()
+local function clearCursor(force)
+    if force ~= true and ctrl.auto_inventory_cursor == false then return false end
     local item = mq.TLO.Cursor
     if not item() or (item.ID() or 0) <= 0 then return false end
     pcall(function()
@@ -3918,10 +4200,7 @@ function runtime.tryMem(slot, spellName, bypassCheck)
         return true
     end
 
-    -- 0. Locate the spell in the book BEFORE touching any gem: an unscribed
-    -- spell must not cost the player whatever was memorized. bypassCheck only
-    -- skips the scribed pre-check in callers; without a book slot there is
-    -- nothing to click, so it aborts here too.
+    -- Confirm the spell is scribed before changing any gem.
     local bookSlot = runtime.getSpellBookSlot(spellName)
     if not bookSlot then
         if bypassCheck then
@@ -3932,7 +4211,7 @@ function runtime.tryMem(slot, spellName, bypassCheck)
         return false
     end
 
-    -- 1. Unmemorize duplicate instances of this spell in other gem slots first
+    -- Remove duplicate copies in other gem slots.
     for s = 1, getNumGems() do
         if s ~= slot and (isGemMatching(s, cleanName) or isGemMatching(s, spellName)) then
             runtime.unmemGem(s)
@@ -3940,16 +4219,6 @@ function runtime.tryMem(slot, spellName, bypassCheck)
         end
     end
 
-    -- 2. Unmemorize target slot if occupied
-    local currentInGem = nil
-    pcall(function() currentInGem = mq.TLO.Me.Gem(slot).Name() end)
-    if currentInGem and currentInGem ~= '' and currentInGem ~= 'NULL' then
-        runtime.unmemGem(slot)
-    end
-
-    -- 3. (book slot resolved in step 0)
-
-    -- 4. Stand up if sitting or ducking
     local isDucked = false
     pcall(function() isDucked = mq.TLO.Me.Ducking() end)
     if mq.TLO.Me.Sitting() or isDucked then
@@ -3962,120 +4231,30 @@ function runtime.tryMem(slot, spellName, bypassCheck)
         return false
     end
 
-    -- 5. Open SpellBookWnd
-    local SBW = function() return mq.TLO.Window('SpellBookWnd') end
+    -- MQ2Memorize handles spellbook interaction and replacing the gem spell.
+    mq.cmdf('/mem "%s" gem%d', cleanName, slot)
 
-    if not SBW().Open() then mq.cmd('/book') end
-    local t = 0
-    while not SBW().Open() and t < 2500 do
-        mq.delay(100)
-        t = t + 100
-        if runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat() then
-            if SBW().Open() then mq.cmd('/book 0') end
-            return false
-        end
-    end
-    if not SBW().Open() then
-        print('\ar[Triune]\ax Could not open the spellbook.')
-        return false
-    end
-
-    -- 6. Detect spells per page in SpellBookWnd
-    local per = 0
-    for i = 0, 24 do
-        local nm
-        pcall(function() nm = SBW().Child('SBW_Spell' .. i).Name() end)
-        if nm then per = per + 1 else break end
-    end
-    if per == 0 then per = 8 end
-
-    -- 7. Determine current page by reading displayed spell slots
-    local curPage, inferred = 1, false
-    for i = 0, per - 1 do
-        local txt
-        pcall(function() txt = SBW().Child('SBW_Spell' .. i).Text() end)
-        if txt and txt ~= '' then
-            txt = txt:match('^%s*(.-)%s*$')
-            local bs = runtime.getSpellBookSlot(txt)
-            if bs then
-                curPage = math.ceil(bs / per)
-                inferred = true
-                break
-            end
-        end
-    end
-
-    if not inferred then
-        for _ = 1, 40 do
-            mq.cmd('/notify SpellBookWnd SBW_PageDown_Button leftmouseup')
-            mq.delay(70)
-            if runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat() then
-                if SBW().Open() then mq.cmd('/book 0') end
-                return false
-            end
-        end
-        curPage = 1
-    end
-
-    -- 8. Turn pages to reach target page
-    local targetPage = math.ceil(bookSlot / per)
-    if curPage ~= targetPage then
-        local diff = targetPage - curPage
-        local btn = (diff > 0) and 'SBW_PageUp_Button' or 'SBW_PageDown_Button'
-        for _ = 1, math.abs(diff) do
-            mq.cmdf('/notify SpellBookWnd %s leftmouseup', btn)
-            mq.delay(math.random(150, 300))
-            if runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat() then
-                if SBW().Open() then mq.cmd('/book 0') end
-                return false
-            end
-        end
-    end
-
-    -- 9. Pick up spell from book page and drop onto gem slot
-    mq.cmdf('/notify SpellBookWnd SBW_Spell%d leftmouseup', (bookSlot - 1) % per)
-    mq.delay(math.random(300, 500))
-    mq.cmdf('/notify CastSpellWnd CSPW_Spell%d leftmouseup', slot - 1)
-
-    -- 10. Wait for CastingWindow (the memorization bar) to start and finish
-    local w = 0
-    while not mq.TLO.Window('CastingWindow').Open() and w < 3000 do
-        mq.delay(100)
-        w = w + 100
-        if runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat() then
-            if SBW().Open() then mq.cmd('/book 0') end
-            clearCursor()
-            return false
-        end
-    end
-    while mq.TLO.Window('CastingWindow').Open() do
+    -- Wait for the requested spell to appear in the gem.
+    local startedAt = os.clock()
+    while os.clock() - startedAt < 15.0 do
         mq.delay(100)
         if runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat() then
-            if SBW().Open() then mq.cmd('/book 0') end
-            clearCursor()
+            print(string.format('\ay[Triune]\ax Memorization interrupted: %s', cleanName))
             return false
         end
-    end
-    mq.delay(400)
-
-    -- 11. Close spellbook
-    if SBW().Open() then
-        mq.cmd('/notify SpellBookWnd SBW_DoneButton leftmouseup')
+        if isGemMatching(slot, cleanName) or isGemMatching(slot, spellName) then
+            print(string.format('\ag[Triune]\ax Memorized "%s" -> gem %d', cleanName, slot))
+            return true
+        end
     end
 
-    clearCursor()
-
-    -- 12. Verification
     if isGemMatching(slot, cleanName) or isGemMatching(slot, spellName) then
         print(string.format('\ag[Triune]\ax Memorized "%s" -> gem %d', cleanName, slot))
         return true
-    elseif (mq.TLO.Me.Gem(cleanName)() or 0) > 0 or (mq.TLO.Me.Gem(spellName)() or 0) > 0 then
-        print(string.format('\ag[Triune]\ax "%s" is on the bar.', cleanName))
-        return true
-    else
-        print(string.format('\ar[Triune]\ax Mem may have failed for "%s" (gem %d).', cleanName, slot))
-        return false
     end
+
+    print(string.format('\ar[Triune]\ax Mem failed or timed out for "%s" (gem %d).', cleanName, slot))
+    return false
 end
 
 DATA.ALIAS_CLASS_MAP = {
@@ -5536,6 +5715,8 @@ function runtime.applyEntry(e)
         if ctrl.action_trained_only == nil then ctrl.action_trained_only = true end
         if ctrl.buff_refresh_sec == nil then ctrl.buff_refresh_sec = 45 end
         if ctrl.ma_id == nil then ctrl.ma_id = 0 end
+        if ctrl.mt_id == nil then ctrl.mt_id = 0 end
+        if ctrl.mt_name == nil then ctrl.mt_name = '' end
         if type(ctrl.custom_ma_list) ~= 'table' then ctrl.custom_ma_list = {} end
         if ctrl.auto_group == nil then ctrl.auto_group = false end
         if ctrl.auto_trade == nil then ctrl.auto_trade = false end
@@ -6257,8 +6438,10 @@ function runtime.setNearestWaypoint()
     end
 end
 
-function runtime.wpAdd(name)
-    local y, x, z = mq.TLO.Me.Y(), mq.TLO.Me.X(), mq.TLO.Me.Z()
+function runtime.wpAdd(name, fromTarget)
+    local source = fromTarget and mq.TLO.Target or mq.TLO.Me
+    if fromTarget and (tonumber(mq.TLO.Target.ID()) or 0) <= 0 then return false end
+    local y, x, z = source.Y(), source.X(), source.Z()
     if not x or not y or not z then return false end
     ctrl.waypoints = ctrl.waypoints or {}
     local wpNum = #ctrl.waypoints + 1
@@ -6780,7 +6963,7 @@ local function loadoutSig()
                 '~' ..
                 tostring(a.enabled) .. '~' .. tostring(a.target) .. '~' .. tostring(a.when) .. '~' .. tostring(a.pct)
                 .. '~' .. tostring(a.boss_only) .. '~' .. tostring(a.burn_only) .. '~' .. tostring(a.priority)
-                .. '~' .. tostring(a.min_xtar) .. '~' .. tostring(a.excl)
+                .. '~' .. tostring(a.min_xtar) .. '~' .. tostring(a.max_casts or 0) .. '~' .. tostring(a.excl)
         end
     end
     local dkeys = {}
@@ -6887,6 +7070,7 @@ end
 -- Called when the logged-in character changes: load that toon's saved setup, or
 -- detect classes fresh if it's new.
 function runtime.onCharacterChanged()
+    runtime.pullerIdleEmail = nil
     loadout = { gems = {}, aas = {}, discs = {}, actions = {}, clickies = {} }
     ctrl = defaultCtrl()
     runtime.pullState = 'IDLE'; runtime.pullTargetId = 0
@@ -9380,6 +9564,9 @@ end
 UI.HELP_COMMANDS = (function() return {
         { cmd = '/ac run / /ac start',                desc = 'Start / unpause auto-combat execution' },
         { cmd = '/ac pause / /ac stop',               desc = 'Pause auto-combat execution, halt movement & disengage pet' },
+        { cmd = '/ac switchtarget',                   desc = 'Force assist MA and redirect pets' },
+        { cmd = '/ac rebuffnow',                      desc = 'Queue Rebuff Now actions' },
+        { cmd = '/ac announce',                       desc = 'Toggle master /bc Announcements' },
         { cmd = '/ac restart',                        desc = 'Stop and re-run the whole script (same as /lua stop triune, /lua run triune)' },
         { cmd = '/ac burn [on|off]',                  desc = 'Toggle burn mode (enables "Burn Only" spells, AAs, discs)' },
         { cmd = '/ac memall',                         desc = 'Queue all missing or mismatched priority spells to memorization bar' },
@@ -9426,6 +9613,7 @@ UI.HELP_COMMANDS = (function() return {
         { cmd = '/triunerun',                         desc = 'Quick keybind command to toggle run / pause' },
 } end)()
 UI.HELP_TARGETS = {
+        { opt = 'None', color = GOOD, desc = 'Cast without selecting, clearing, or restoring a target. Missing buff checks self; target HP and corpse triggers are not applicable.' },
         { opt = 'E: All Enemies',     color = ERR,  desc = 'Multi-Target mode: Evaluates ALL hostile enemies on your Extended Target (XTarget) window. For duration spells (DoTs, debuffs, snares, mes), sequentially casts on each enemy missing the effect and yields once all have it. For nukes/direct damage, round-robins casts evenly across all XTarget enemies. Honors per-mob max_casts and skips locked-out/immune mobs.' },
         { opt = 'E: Current Target',  color = ERR,  desc = 'Casts directly on your currently active game target (Target TLO). Does not switch targets automatically.' },
         { opt = 'E: Assist Target',   color = ERR,  desc = 'Targets the hostile mob currently targeted by your configured Main Assist. If MA has no target and Assist Self-Defense is on, falls back to your direct attacker.' },
@@ -9439,6 +9627,7 @@ UI.HELP_TARGETS = {
         { opt = 'F: Group, then Me',  color = GOOD, desc = 'Checks present, living group members in range first, then you. Targets the first whose individual condition is met, switching and restoring your previous target afterward.' },
         { opt = 'F: Whole Group',     color = GOOD, desc = 'Targets your character to cast group-wide spells (group heals, group buffs, group auras).' },
         { opt = 'F: Pet',             color = GOOD, desc = 'Targets your summoned pet. On multi-class trio characters with multiple pets, prioritizes the pet class matching the spell, lowest HP pet, or pet missing the buff.' },
+        { opt = 'F: Group Pets',      color = GOOD, desc = 'Targets a living group member pet (not your own), prioritizing pets needing a heal, buff, or cure.' },
 }
 UI.HELP_CONDITIONS = {
         { when = 'always',               desc = 'Casts whenever the spell gem or ability is ready and off cooldown (respects mana and reagent requirements).' },
@@ -9447,7 +9636,9 @@ UI.HELP_CONDITIONS = {
         { when = 'target HP <=',         desc = 'Casts when the target\'s HP percentage drops to or below the configured slider threshold.' },
         { when = 'target HP between',    desc = 'Casts only when target HP is between the configured minimum HP and percentage threshold (e.g. DoTs between 20% and 90%).' },
         { when = 'my HP <=',             desc = 'Casts when your own character\'s HP percentage drops to or below threshold (heals, defensives, Feign Death, Mend).' },
+        { when = 'my HP >=',             desc = 'Casts when your own character\'s HP percentage is at or above the configured threshold.' },
         { when = 'my Mana <=',           desc = 'Casts when your character\'s Mana percentage drops to or below threshold (Cannibalize, mana taps, rods).' },
+        { when = 'my Mana >=',           desc = 'Casts when your character\'s Mana percentage is at or above the configured threshold.' },
         { when = 'missing buff',         desc = 'Casts only when the target does not currently have this buff or debuff active.' },
         { when = 'missing pet',          desc = 'Casts to summon a class pet when your pet is dead or missing.' },
         { when = 'has Poison',           desc = 'Casts cure spells when the target is afflicted with poison counters.' },
@@ -9456,6 +9647,7 @@ UI.HELP_CONDITIONS = {
         { when = 'has Curse',            desc = 'Casts cure spells when the target is afflicted with curse counters.' },
         { when = 'has Corruption',       desc = 'Casts cure spells when the target is afflicted with corruption counters.' },
         { when = 'Aggro on Me',          desc = 'Casts when an enemy mob currently has primary aggro on your character.' },
+        { when = 'Lost Aggro',           desc = 'Casts once when an enemy previously attacking you switches aggro to someone else.' },
         { when = 'my Aggro >=',          desc = 'Casts when your secondary aggro percentage meets or exceeds threshold (fade, jolt, de-aggro).' },
         { when = 'ally is Dead',         desc = 'Casts resurrection spells when a group member is dead/corpse.' },
         { when = 'add is loose',         desc = 'Casts when an unmezzed or uncontrolled add is detected on your Extended Target list.' },
@@ -9650,6 +9842,26 @@ end
 
 -- Row-rendering for the Spell Gems tab (Compact layout).
 -- UI: spell/gem list editor
+function UI.drawSecondTrigger(entry)
+    local modes = { 'Only', 'And', 'Or' }
+    ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(65))
+    local mode = modes[ImGui.Combo('##triggerjoin', idxOf(modes, entry.trigger_join or 'Only'), modes)]
+    if mode ~= entry.trigger_join then entry.trigger_join = mode; runtime.saveLoadout(true) end
+    if mode == 'And' or mode == 'Or' then
+        ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(116))
+        local when = COMBO_OPTIONS.WHENS[ImGui.Combo('##trigger2', idxOf(COMBO_OPTIONS.WHENS, entry.when2 or 'always'), COMBO_OPTIONS.WHENS)]
+        if when ~= entry.when2 then entry.when2 = when; runtime.saveLoadout(true) end
+        ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(57))
+        local pct = ImGui.SliderInt('##pct2', tonumber(entry.pct2) or 100, 1, 100, '%d%%')
+        if pct ~= entry.pct2 then entry.pct2 = pct; runtime.saveLoadout(true) end
+        if when == 'target HP between' then
+            ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(48))
+            local min = ImGui.SliderInt('##minhp2', tonumber(entry.min_hp2) or 20, 0, 100, '%d%%>')
+            if min ~= entry.min_hp2 then entry.min_hp2 = min; runtime.saveLoadout(true) end
+        end
+    end
+end
+
 function UI.drawGemList(gemsTable, idPrefix, isActiveSet, allowBurn)
     if allowBurn == nil then allowBurn = true end
     local maxGems = getNumGems()
@@ -9717,6 +9929,14 @@ function UI.drawGemList(gemsTable, idPrefix, isActiveSet, allowBurn)
                 end
                 ImGui.SameLine()
 
+                local gemBCA = ImGui.Checkbox('/bc##gem', g.bca == true)
+                if gemBCA ~= (g.bca == true) then
+                    g.bca = gemBCA
+                    runtime.saveLoadout(true)
+                end
+                if ImGui.IsItemHovered() then ImGui.SetTooltip('Send /bc Casting <spell> on <target> (<id>) when casting.') end
+                ImGui.SameLine()
+
                 -- Live In-UI Status Badge
                 local bCol, bText, bTip = UI.getGemStatusBadge(i, g)
                 accent(bCol, bText)
@@ -9781,6 +10001,7 @@ function UI.drawGemList(gemsTable, idPrefix, isActiveSet, allowBurn)
 
                         -- target
                         ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(133))
+                        refreshGroupTargetOptions()
                         local newTgt = UI.targetCombo('##t', g.target)
                         if ImGui.IsItemHovered() then
                             ImGui.SetTooltip('Target: who to cast on (Myself, Tank, Target, MA Target, Pet).')
@@ -9838,6 +10059,7 @@ function UI.drawGemList(gemsTable, idPrefix, isActiveSet, allowBurn)
                             end
                         end
 
+                        UI.drawSecondTrigger(g)
                         -- Bard: keep singing vs sing once and resing on drop
                         if cls == 'Brd' then
                             ImGui.SameLine()
@@ -10038,6 +10260,9 @@ function UI.drawGemTabHeader(gemsTable)
     if ImGui.IsItemHovered() then
         ImGui.SetTooltip('Auto-swap spell gems during downtime to cast missing buffs.')
     end
+    ImGui.SameLine()
+    if ImGui.Button('Rebuff Now') then runtime.requestManualRebuff() end
+    if ImGui.IsItemHovered() then ImGui.SetTooltip('Recast configured missing-buff actions once, even if the buff is already active. Waits for combat to end.') end
 
     ImGui.Separator()
 end
@@ -10246,6 +10471,7 @@ function UI.drawClickieTab()
 
             if c.enabled ~= false then
                 ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(133))
+                refreshGroupTargetOptions()
                 local newCTarget = UI.targetCombo('##ct', c.target)
                 if ImGui.IsItemHovered() then
                     UI.setTooltip('Target condition: who or what to use this clickie on (e.g. Myself, Tank, Current Target, MA Target, Pet).')
@@ -10277,6 +10503,7 @@ function UI.drawClickieTab()
                     end
                 end
 
+                        UI.drawSecondTrigger(c)
                 ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(35))
                 local curXt = tonumber(c.min_xtar) or 1
                 if curXt < 1 then curXt = 1 end
@@ -10437,6 +10664,7 @@ function UI.drawAbilitiesTab()
                         end
                     else
                         ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(133))
+                        refreshGroupTargetOptions()
                         local newActTarget = UI.targetCombo('##actt', entry.target)
                         if ImGui.IsItemHovered() then
                             ImGui.SetTooltip('Target condition: who or what to use this ability on (e.g. Myself, Tank, Current Target, MA Target, Pet).')
@@ -10445,7 +10673,7 @@ function UI.drawAbilitiesTab()
                         ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(116))
                         local wi = ImGui.Combo('##actw', idxOf(COMBO_OPTIONS.WHENS, entry.when), COMBO_OPTIONS.WHENS)
                         if ImGui.IsItemHovered() then
-                            ImGui.SetTooltip('Trigger condition: when this ability should be used (e.g. in combat, my HP <=, always).')
+                            ImGui.SetTooltip('Trigger condition for this ability, including Lost Aggro (enemy target of target is not you).')
                         end
                         entry.when = COMBO_OPTIONS.WHENS[wi]
                         ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(57))
@@ -10465,6 +10693,7 @@ function UI.drawAbilitiesTab()
                                 UI.setTooltip(string.format('Threshold: %d%% (Set to 0%% to disable this ability).', spVal))
                             end
                         end
+                        UI.drawSecondTrigger(entry)
                         ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(35))
                         local curXt = tonumber(entry.min_xtar) or 1
                         if curXt < 1 then curXt = 1 end
@@ -10544,6 +10773,35 @@ function runtime.aaGroupBusyCached(name, a)
     return false
 end
 
+-- General activated AAs are not tied to a gestalt class.
+function runtime.aaDisplayClasses()
+    local classes = {}
+    local found = false
+    for _, cls in ipairs(myClasses or {}) do
+        classes[#classes + 1] = cls
+        for _, list in pairs(DATA.aas[cls] or {}) do
+            if type(list) == 'table' then
+                for _, item in ipairs(list) do
+                    local name = type(item) == 'table' and (item[1] or item.name) or item
+                    if name == 'Alternately Advanced Fireworks' then found = true end
+                end
+            end
+        end
+    end
+    if not found then classes[#classes + 1] = 'General' end
+    return classes
+end
+
+function runtime.aaDisplayData(cls)
+    if cls ~= 'General' then return DATA.aas[cls] or {} end
+    local sec = 60
+    pcall(function()
+        local aa = mq.TLO.Me.AltAbility('Alternately Advanced Fireworks')
+        if aa() then sec = tonumber(aa.ReuseTime()) or sec end
+    end)
+    return { [sec] = { 'Alternately Advanced Fireworks' } }
+end
+
 function UI.drawAATab()
     if not ImGui.BeginTabItem('AAs') then return end
     ImGui.TextWrapped('Activated Alternate Advancements (each has its own timer -- all fire when ready). Grouped by cooldown. Use Grp to chain AAs that do the same thing.')
@@ -10577,8 +10835,8 @@ function UI.drawAATab()
         local TIER_ORDER = { 'short', 'mid', 'burn' }
         for _, tier in ipairs(TIER_ORDER) do
             local any = false
-            for _, cls in ipairs(myClasses) do
-                for sec, list in pairs(DATA.aas[cls] or {}) do
+            for _, cls in ipairs(runtime.aaDisplayClasses()) do
+                for sec, list in pairs(runtime.aaDisplayData(cls)) do
                     local isTuple = type(list) == 'table' and type(list[1]) == 'string' and tonumber(list[2]) ~= nil
                     local secNum = isTuple and tonumber(list[2]) or tonumber(sec) or 60
                     if aaTier(secNum) == tier and type(list) == 'table' then
@@ -10593,12 +10851,26 @@ function UI.drawAATab()
                                 -- Unsaved rows use a throwaway default, stored only once
                                 -- enabled (the only control a disabled row shows).
                                 local stored = loadout.aas[nm]
+                                if nm == 'Alternately Advanced Fireworks' and not stored and loadout.aas['Summon Firework'] then
+                                    stored = loadout.aas['Summon Firework']
+                                    loadout.aas[nm] = stored
+                                    loadout.aas['Summon Firework'] = nil
+                                    runtime.saveLoadout(true)
+                                end
                                 local entry = stored or
-                                    { cls = cls, target = 'F: Myself', when = isFD and 'my HP <=' or 'in combat', enabled = false, pct = isFD and 20 or 30, burn_only = false }
+                                    { cls = cls, target = 'F: Myself', when = nm == 'Alternately Advanced Fireworks' and 'always' or (isFD and 'my HP <=' or 'in combat'), enabled = false, pct = isFD and 20 or 30, burn_only = false }
                                 entry.enabled = ImGui.Checkbox('##en', entry.enabled)
                                 if ImGui.IsItemHovered() then
                                     ImGui.SetTooltip(string.format('Enable or disable %s.', nm))
                                 end
+                                ImGui.SameLine()
+                                local aaBCA = ImGui.Checkbox('/bc##aa', entry.bca == true)
+                                if aaBCA ~= (entry.bca == true) then
+                                    entry.bca = aaBCA
+                                    loadout.aas[nm] = entry
+                                    runtime.saveLoadout(true)
+                                end
+                                if ImGui.IsItemHovered() then ImGui.SetTooltip('Announce this AA through /bc when activated.') end
                                 ImGui.SameLine(); local r, gc, b, a = classColor(cls); ImGui.TextColored(r, gc, b, a, cls) ---@diagnostic disable-line: param-type-mismatch
                                 if ImGui.IsItemHovered() then
                                     ImGui.SetTooltip(string.format('Class: %s', cls))
@@ -10613,6 +10885,7 @@ function UI.drawAATab()
                                 end
                                 if entry.enabled then
                                     ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(133))
+                                    refreshGroupTargetOptions()
                                     local newAATarget = UI.targetCombo('##aat', entry.target)
                                     if ImGui.IsItemHovered() then
                                         ImGui.SetTooltip('Target condition: who or what to cast this ability on (e.g. Myself, Tank, Current Target, MA Target, Pet).')
@@ -10641,6 +10914,7 @@ function UI.drawAATab()
                                             UI.setTooltip(string.format('Threshold: %d%% (Set to 0%% to disable this ability).', newPct))
                                         end
                                     end
+                        UI.drawSecondTrigger(entry)
                                     ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(35))
                                     local curXt = tonumber(entry.min_xtar) or 1
                                     if curXt < 1 then curXt = 1 end
@@ -10651,6 +10925,20 @@ function UI.drawAATab()
                                     if ImGui.IsItemHovered() then
                                         ImGui.SetTooltip(
                                             'Minimum number of active NPCs on XTarget required for this AA to fire.')
+                                    end
+                                    ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(48))
+                                    local maxCastOpts = { 'Unl', '1', '2', '3', '4', '5', '6', '7', '8', '9', '10' }
+                                    local curMc = tonumber(entry.max_casts) or 0
+                                    if curMc < 0 or curMc > 10 then curMc = 0 end
+                                    local newMci = ImGui.Combo('##aamc', curMc + 1, maxCastOpts)
+                                    local newMc = (newMci == 1) and 0 or (newMci - 1)
+                                    if newMc ~= curMc then entry.max_casts = newMc end
+                                    if ImGui.IsItemHovered() then
+                                        if newMc == 0 then
+                                            UI.setTooltip('Per-target Cast Limit: Unlimited (Unl). Triune will fire this AA whenever its conditions are met.')
+                                        else
+                                            UI.setTooltip(string.format('Per-target Cast Limit: Max %d cast(s) per target. Once fired %d time(s) on a target, Triune will not fire this AA on that target again.', newMc, newMc))
+                                        end
                                     end
                                     ImGui.SameLine()
                                     local aabossVal = ImGui.Checkbox('Boss##aabs', entry.boss_only or false)
@@ -10934,6 +11222,7 @@ function UI.drawDiscTab()
                     end
                     if entry.enabled then
                         ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(133))
+                        refreshGroupTargetOptions()
                         local newDiscTarget = UI.targetCombo('##dt', entry.target)
                         if ImGui.IsItemHovered() then
                             ImGui.SetTooltip('Target condition: who or what to use this discipline on (e.g. Myself, Tank, Current Target, MA Target, Pet).')
@@ -10962,6 +11251,7 @@ function UI.drawDiscTab()
                                 UI.setTooltip(string.format('Threshold: %d%% (Set to 0%% to disable this discipline).', dpVal))
                             end
                         end
+                        UI.drawSecondTrigger(entry)
                         ImGui.SameLine(); ImGui.SetNextItemWidth(UI.px(35))
                         local curXt = tonumber(entry.min_xtar) or 1
                         if curXt < 1 then curXt = 1 end
@@ -11139,6 +11429,7 @@ function UI.drawWaypointAnchorEditor(idx, wp)
 end
 
 function UI.startEngine()
+    local wasRunning = ctrl.running
     if ctrl.use_waypoints and ctrl.waypoints and #ctrl.waypoints > 0 then
         if not runtime.wpAnchorActive() or (not runtime.wpPatrol and not runtime.wpKeepDestination) then
             runtime.setNearestWaypoint()
@@ -11148,6 +11439,9 @@ function UI.startEngine()
     if runtime.wpPatrol then runtime.wpPatrol.lastTick = nil end
     ctrl.running = true
     runtime.wasRunning = true
+    if not wasRunning and ctrl.bc_announcements_enabled ~= false then
+        mq.cmd('/bc Triune unpaused')
+    end
     if not navLoaded() and ctrl.mode ~= 'Manual' then
         mq.cmd('/popup [Triune] WARNING: MQ2Nav is NOT loaded!')
         print('\ar[Triune WARNING]\ax MQ2Nav plugin is not loaded! Movement and navigation require MQ2Nav (/plugin mq2nav).')
@@ -11163,10 +11457,14 @@ function UI.startEngine()
 end
 
 function UI.pauseEngine()
+    local wasRunning = ctrl.running
     runtime.wpAcquired()
     ctrl.running = false
     runtime.wasRunning = false
     if runtime.fullStop then runtime.fullStop() end
+    if wasRunning and ctrl.bc_announcements_enabled ~= false then
+        mq.cmd('/bc Triune paused')
+    end
 end
 
 -- Pushes ImGuiCol.<name> = rgb when the binding knows that colour; returns
@@ -11239,6 +11537,17 @@ function UI.drawActionControls()
     UI.drawStartPauseButton('##btnRun', 130, 24)
     ImGui.SameLine()
     UI.drawBurnButton('##btnBurn', 130, 24)
+
+    ImGui.SameLine(0, UI.px(10))
+    local bcEnabled = ctrl.bc_announcements_enabled ~= false
+    local newBCEnabled = ImGui.Checkbox('/bc Announcements##globalBC', bcEnabled)
+    if newBCEnabled ~= bcEnabled then
+        ctrl.bc_announcements_enabled = newBCEnabled
+        runtime.saveLoadout(true)
+    end
+    if ImGui.IsItemHovered() then
+        ImGui.SetTooltip('Master switch for all /bc casting and confirmed mez announcements. Individual /bc checkboxes are preserved.')
+    end
 
     ImGui.SameLine(0, UI.px(14))
     local modeStr = ctrl.mode or 'Manual'
@@ -11708,7 +12017,7 @@ function UI.drawStatusTab()
 
             -- Target Quick Actions Toolbar
             if ImGui.Button('Face Target##statFace') then
-                mq.cmd('/face fast')
+                mq.cmd(faceFastPrefix())
             end
             if ImGui.IsItemHovered() then UI.setTooltip('Turns character directly toward current target.') end
 
@@ -12542,6 +12851,27 @@ function UI.drawControlTab()
     end
     accent(MUTED, MODES.SUB_DESC[descKey] or MODES.DESC[ctrl.mode] or '')
 
+    local faceNoLook, faceNoLookChanged = ImGui.Checkbox('Use NoLook with /face fast##faceNoLook',
+        ctrl.face_nolook == true)
+    if faceNoLookChanged then
+        ctrl.face_nolook = faceNoLook
+        runtime.saveLoadout(true)
+    end
+    if ImGui.IsItemHovered() then
+        ImGui.SetTooltip('Adds nolook to all /face fast commands to prevent vertical camera movement.')
+    end
+
+    ImGui.SameLine()
+    local stickUW, stickUWChanged = ImGui.Checkbox('Use UW with /stick##stickUW', ctrl.stick_uw == true)
+    if stickUWChanged then
+        ctrl.stick_uw = stickUW
+        pursuit.lastNavTargetId = 0
+        runtime.saveLoadout(true)
+    end
+    if ImGui.IsItemHovered() then
+        ImGui.SetTooltip('Adds uw to all movement /stick commands.')
+    end
+
     -- Manual Mode Contextual Controls
     if ctrl.mode == 'Manual' then
         accent(GOLD, 'Camp Location (optional)')
@@ -12959,6 +13289,18 @@ function UI.drawControlTab()
             end
 
             ImGui.SameLine()
+            ImGui.SetNextItemWidth(UI.px(100))
+            local newWait, changedWait = ImGui.InputFloat('Waypoint Wait (sec)##wpClearWait',
+                ctrl.waypoint_clear_wait or 0, 0, 0, '%.1f')
+            if changedWait then
+                ctrl.waypoint_clear_wait = math.max(0, math.min(30, newWait or 0))
+                runtime.saveLoadout(true)
+            end
+            if ImGui.IsItemHovered() then
+                ImGui.SetTooltip('Seconds to wait after post-combat pet and buff recasting, before moving to the next waypoint (0-30).')
+            end
+
+            ImGui.SameLine()
             ImGui.SetNextItemWidth(UI.px(130))
             local newScan, changedScan = ImGui.SliderInt('Scan Radius##wpScanRadius', ctrl.waypoint_scan_radius or 100,
                 20, 500)
@@ -13171,6 +13513,15 @@ function UI.drawControlTab()
             end
 
             ImGui.SameLine()
+            if ImGui.Button('Add Target Location##addWpTarget') then
+                local wpNum = runtime.wpAdd(nil, true)
+                if not wpNum then print('\ar[Triune]\ax Select a target with a valid location first.') end
+            end
+            if ImGui.IsItemHovered() then
+                ImGui.SetTooltip('Saves the selected target position (Y, X, Z) as a Puller waypoint.')
+            end
+
+            ImGui.SameLine()
             if ImGui.Button('Clear All Waypoints##clearWps') then
                 runtime.wpClear()
             end
@@ -13198,7 +13549,19 @@ function UI.drawControlTab()
                         ImGui.Text(tostring(idx))
 
                         ImGui.TableNextColumn()
-                        ImGui.Text(wp.name or ('WP ' .. idx))
+                        ImGui.SetNextItemWidth(UI.px(125))
+                        local oldName = wp.name or ('WP ' .. idx)
+                        local editedName = ImGui.InputText(string.format('##wpName_%d', idx), oldName, 128)
+                        if type(editedName) == 'string' and editedName ~= oldName then
+                            wp.name = editedName
+                        end
+                        local okDone, editDone = pcall(ImGui.IsItemDeactivatedAfterEdit)
+                        if (okDone and editDone) or (not okDone and type(editedName) == 'string' and editedName ~= oldName) then
+                            if not wp.name or wp.name:match('^%s*$') then wp.name = 'WP ' .. idx end
+                            runtime.saveLoadout(true)
+                            runtime.syncWaypointMapLines()
+                        end
+                        if ImGui.IsItemHovered() then ImGui.SetTooltip('Edit the waypoint name. Changes save when you finish editing.') end
 
                         ImGui.TableNextColumn()
                         ImGui.Text(string.format('%.1f, %.1f, %.1f', wp.y or 0, wp.x or 0, wp.z or 0))
@@ -13491,6 +13854,31 @@ function UI.drawControlTab()
             ImGui.SetTooltip('Select Main Assist by player ID.\nDynamically populated with current group members and custom targets.')
         end
 
+        -- Main Tank is independent of the Main Assist. No selection means
+        -- all friendly 'Tank' targets fall back to the configured MA.
+        accent(GOLD, 'Main Tank Selection (defaults to Main Assist)')
+        local mtIdx = 1
+        if (ctrl.mt_id or 0) > 0 or (ctrl.mt_name or '') ~= '' then
+            for idx, c in ipairs(candidates) do
+                if ((ctrl.mt_id or 0) > 0 and c.id == ctrl.mt_id)
+                    or ((ctrl.mt_name or '') ~= '' and c.name:lower() == ctrl.mt_name:lower()) then
+                    mtIdx = idx
+                    break
+                end
+            end
+        end
+        ImGui.SetNextItemWidth(UI.px(260))
+        local newMtIdx = ImGui.Combo('##mtSelectCombo', mtIdx, comboLabels)
+        if newMtIdx ~= mtIdx then
+            local chosen = candidates[newMtIdx]
+            ctrl.mt_id = (chosen and chosen.id) or 0
+            ctrl.mt_name = (chosen and chosen.name) or ''
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            ImGui.SetTooltip('Tank targets use this character. Leave unset to use the Main Assist.')
+        end
+
         ImGui.SameLine()
         if ImGui.Button('+ Add Target##maAdd') then
             runtime.addCustomAssistTarget()
@@ -13610,12 +13998,13 @@ function UI.drawControlTab()
             if ImGui.IsItemHovered() then
                 ImGui.SetTooltip('Clear the Assist Camp anchor point. Character will hold wherever the previous fight ended.')
             end
-        elseif ctrl.submode == 'Backline' then
-            ctrl.chase = ImGui.Checkbox('Follow MA in Backline##backlineChase', ctrl.chase)
+        elseif ctrl.submode == 'Backline' or ctrl.submode == 'Healer' then
+            local isHealer = ctrl.submode == 'Healer'
+            ctrl.chase = ImGui.Checkbox((isHealer and 'Follow MA in Healer##healerChase' or 'Follow MA in Backline##backlineChase'), ctrl.chase)
             if ImGui.IsItemHovered() then
                 ImGui.SetTooltip('When checked, follows the Main Assist at the configured Chase Distance when out of combat.\nWhen combat begins, holds backline position and assists with spells and ranged attacks without running into melee.')
             end
-            accent(MUTED, 'Backline stays back at Chase Distance and assists MA with ranged/spells without moving to melee.')
+            accent(MUTED, isHealer and 'Healer stays back and does not auto-target enemies; healing and buffs remain active.' or 'Backline stays back at Chase Distance and assists MA with ranged/spells without moving to melee.')
         end
     end
 
@@ -15072,6 +15461,30 @@ function UI.drawSettingsTab()
         end
     end
 
+    if ImGui.CollapsingHeader('Cursor Management', ImGuiTreeNodeFlags.DefaultOpen) then
+        local enabled = ctrl.auto_inventory_cursor ~= false
+        local changed = ImGui.Checkbox('Auto Inventory Cursor Items', enabled)
+        if changed ~= enabled then
+            ctrl.auto_inventory_cursor = changed
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            ImGui.SetTooltip('Automatically inventory cursor items during automated actions. /ac clearcursor works regardless of this setting.')
+        end
+    end
+
+    if ImGui.CollapsingHeader('Buff Coordination', ImGuiTreeNodeFlags.DefaultOpen) then
+        local pauseEnabled = ctrl.request_puller_pause_rebuffs ~= false
+        local pauseChanged = ImGui.Checkbox('Request puller pause for rebuffs', pauseEnabled)
+        if pauseChanged ~= pauseEnabled then
+            ctrl.request_puller_pause_rebuffs = pauseChanged
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            ImGui.SetTooltip('When enabled, Assist characters ask Pullers over Box Network to pause new pulls during rebuffs. Disable to stop sending wait requests. Enabled by default.')
+        end
+    end
+
     if ImGui.CollapsingHeader('Group Resurrection', ImGuiTreeNodeFlags.None) then
         local rezVal = ImGui.Checkbox('Auto-resurrect group members##autoGroupRez', ctrl.auto_group_rez == true)
         if rezVal ~= (ctrl.auto_group_rez == true) then
@@ -15089,6 +15502,17 @@ function UI.drawSettingsTab()
 
     -- 3. Navigation & Hazard Avoidance
     if ImGui.CollapsingHeader('Navigation & Hazard Avoidance', ImGuiTreeNodeFlags.DefaultOpen) then
+        local emailEnabled = ctrl.email_when_stuck == true
+        local emailChanged = ImGui.Checkbox('Email when stuck', emailEnabled)
+        if emailChanged ~= emailEnabled then
+            ctrl.email_when_stuck = emailChanged
+            runtime.pullerIdleEmail = nil
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            ImGui.SetTooltip('Send one MQ2Email alert after 10 continuous minutes out of combat without movement while Puller is running. Combat or movement resets the timer.')
+        end
+
         if not navLoaded() then
             accent(WARN, 'MQ2Nav is NOT loaded! Navigation and pathfinding require MQ2Nav.')
             ImGui.SameLine()
@@ -15621,6 +16045,11 @@ function UI.applyPrimaryMode(newPrimaryMode)
     else
         ctrl.submode = 'Hunt'
     end
+    -- Keep the shared MA-follow checkbox consistent with the selected Assist movement mode.
+    if ctrl.mode == 'Assist' then
+        if ctrl.submode == 'Chase' then ctrl.chase = true
+        elseif ctrl.submode == 'Camp' then ctrl.chase = false end
+    end
     runtime.saveLoadout(true)
     return true
 end
@@ -15628,6 +16057,10 @@ end
 function UI.applySubmode(newSubmode)
     if newSubmode == nil or newSubmode == ctrl.submode then return false end
     ctrl.submode = newSubmode
+    if ctrl.mode == 'Assist' then
+        if newSubmode == 'Chase' then ctrl.chase = true
+        elseif newSubmode == 'Camp' then ctrl.chase = false end
+    end
     runtime.saveLoadout(true)
     return true
 end
@@ -16116,7 +16549,12 @@ function UI.drawMiniGui()
     -- The X on the mini window returns to the full window; it used to write
     -- the script-level `open` flag and so terminated the whole script.
     local miniOpen
+    if runtime.minimizeRequest ~= nil then
+        ImGui.SetNextWindowCollapsed(runtime.minimizeRequest, ImGuiCond.Always)
+        runtime.minimizeRequest = nil
+    end
     miniOpen, show = ImGui.Begin('Triune AutoCombat Mini v' .. VERSION .. '###triuneMini', true, flags)
+    runtime.mainCollapsed = ImGui.IsWindowCollapsed()
     if not miniOpen then
         ctrl.compact = false
         UI.preEndWindow('mini', true)
@@ -16184,7 +16622,12 @@ function UI.drawFullGui()
     local charName = myName or (mq.TLO.Me.CleanName and mq.TLO.Me.CleanName()) or '(no character)'
     local winTitle = string.format('TAC v%s - %s (%s)###triune', VERSION, charName, clsText)
     UI.preBeginWindow('main')
+    if runtime.minimizeRequest ~= nil then
+        ImGui.SetNextWindowCollapsed(runtime.minimizeRequest, ImGuiCond.Always)
+        runtime.minimizeRequest = nil
+    end
     open, show = ImGui.Begin(winTitle, open, UI.windowFlags('main', winFlags))
+    runtime.mainCollapsed = ImGui.IsWindowCollapsed()
     if not show then
         UI.preEndWindow('main')
         ImGui.End(); UI.popTheme(); return
@@ -16546,6 +16989,42 @@ local function baseTok(token)
 end
 
 
+-- Combat target lock: a live selected enemy is authoritative. This also
+-- respects manual target changes because the player's CURRENT selection wins.
+-- Friendly spell targets remain available for heals and buffs.
+function runtime.combatLockedTargetId()
+    if not ctrl.running or ctrl.mode == 'Assist' then return 0 end
+    local fighting = false
+    pcall(function() fighting = mq.TLO.Me.Combat() or mq.TLO.Me.AutoFire() end)
+    if not fighting then return 0 end
+    local id = tonumber(mq.TLO.Target.ID()) or 0
+    if id <= 0 or not isHostileTarget(id) then return 0 end
+    local sp = mq.TLO.Spawn(id)
+    if not sp() or sp.Dead() or sp.Type() == 'Corpse' or sp.State() == 'DEAD' then return 0 end
+    return id
+end
+
+-- Once a target dies, take the first live hostile in the extended target list,
+-- in slot order rather than lowest HP or proximity.
+function runtime.firstCombatXtargetId()
+    local slots = 13
+    pcall(function() slots = tonumber(mq.TLO.Me.XTargetSlots()) or 13 end)
+    for i = 1, slots do
+        local xt = mq.TLO.Me.XTarget(i)
+        if xt and xt() then
+            local id = tonumber(xt.ID()) or 0
+            if id > 0 and isHostileTarget(id) and not isSpawnPetOrPlayer(id)
+                and not isGroupOrRaidMember(id) and not isIgnored(xt.CleanName()) then
+                local sp = mq.TLO.Spawn(id)
+                if sp() and not sp.Dead() and sp.Type() ~= 'Corpse' and sp.State() ~= 'DEAD' then
+                    return id
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function runtime.setTarget(id, allowCorpse)
     if not id or id == 0 then return false end
     local reqTargetId = getActiveTargetRequiredCastingId()
@@ -16559,6 +17038,10 @@ function runtime.setTarget(id, allowCorpse)
             and runtime.isGroupRezCorpse(id)) then return false end
     end
     if mq.TLO.Target.ID() == id then return true end
+    local lockedId = runtime.combatLockedTargetId()
+    if ctrl.mode ~= 'Assist' and lockedId > 0 and lockedId ~= id and isHostileTarget(id) then
+        return false
+    end
     local wasCombat = mq.TLO.Me.Combat()
     mq.cmdf('/target id %d', id)
     local t = 0
@@ -16581,6 +17064,109 @@ end
 -- comparing .Name() directly, matching the scanKnownDiscs() fix. This is what
 -- was letting Paladin buffs "keep trying to buff even though I have it": a
 -- false negative from Buff(name) reads as "missing" and re-fires forever.
+-- Songs may be absent from BuffCount and direct Song(name) can fail on
+-- emulator builds. Scan the song window by slot as well.
+function runtime.effectMatches(effect, name)
+    local wanted = tostring(name or ''):lower()
+    local function matches(v) return type(v) == 'string' and v:lower() == wanted end
+    local ok, v = pcall(function() return effect.Name() end)
+    if ok and matches(v) then return true end
+    ok, v = pcall(function() return effect.Spell.Name() end)
+    if ok and matches(v) then return true end
+    ok, v = pcall(function() return effect() end)
+    if ok and matches(v) then return true end
+    local sid, eid
+    pcall(function() sid = tonumber(mq.TLO.Spell(name).ID()) end)
+    pcall(function() eid = tonumber(effect.Spell.ID()) end)
+    return sid ~= nil and sid > 0 and sid == eid
+end
+
+-- Some emulator songs appear only in the client song-window tooltips.
+-- Return presence separately from duration; never use local UI for other spawns.
+function runtime.songWindowEffect(name)
+    local wanted = tostring(name or ''):lower()
+    local found, seconds = false, -1
+    if wanted == '' then return found, seconds end
+    pcall(function()
+        local w = mq.TLO.Window('ShortDurationBuffWindow').FirstChild
+        for i = 1, 120 do
+            if not w() then break end
+            local control = tostring(w.Name() or '')
+            if control:match('^SDBW_Buff%d+_Button$') then
+                local tip = tostring(w.Tooltip() or '')
+                local label, duration = tip:match('^(.-)%s+%(([^()]*)%)%s*$')
+                if (label or tip):lower() == wanted then
+                    found = true
+                    if duration then
+                        local total, parsed = 0, false
+                        local units = { d = 86400, h = 3600, m = 60, s = 1 }
+                        for n, unit in duration:gmatch('(%d+)%s*([dhms])') do
+                            total = total + tonumber(n) * units[unit]
+                            parsed = true
+                        end
+                        if parsed then seconds = total end
+                    end
+                    break
+                end
+            end
+            w = w.Next
+        end
+    end)
+    return found, seconds
+end
+
+local function songRemainingSeconds(spawnObj, name)
+    local wanted = tostring(name or ''):lower()
+    if wanted == '' then return -1 end
+    local remaining = -1
+    local function checkSong(song)
+        if not song then return end
+        pcall(function()
+            if not runtime.effectMatches(song, name) then return end
+            local seconds = -1
+            if song.Duration and song.Duration.TotalSeconds then
+                seconds = tonumber(song.Duration.TotalSeconds()) or -1
+            end
+            remaining = seconds
+        end)
+    end
+    pcall(function() checkSong(spawnObj.Song(name)) end)
+    if remaining >= 0 then return remaining end
+    for slot = 1, 40 do
+        pcall(function() checkSong(spawnObj.Song(slot)) end)
+        if remaining >= 0 then return remaining end
+    end
+    return remaining
+end
+
+local function hasNamedSong(spawnObj, name, minSec)
+    local wanted = tostring(name or ''):lower()
+    if wanted == '' then return false end
+    local found = false
+    local function checkSong(song)
+        if not song then return end
+        pcall(function()
+            if not runtime.effectMatches(song, name) then return end
+            if (tonumber(minSec) or 0) > 0 then
+                local seconds = -1
+                if song.Duration and song.Duration.TotalSeconds then
+                    seconds = tonumber(song.Duration.TotalSeconds()) or -1
+                end
+                found = seconds < 0 or seconds > minSec
+            else
+                found = true
+            end
+        end)
+    end
+    pcall(function() checkSong(spawnObj.Song(name)) end)
+    if found then return true end
+    for slot = 1, 40 do
+        pcall(function() checkSong(spawnObj.Song(slot)) end)
+        if found then return true end
+    end
+    return false
+end
+
 function runtime.getBuffRemainingSeconds(spawnObj, name, isMe)
     name = tostring(name or '')
     if name == '' or not spawnObj() then return -1 end
@@ -16591,15 +17177,54 @@ function runtime.getBuffRemainingSeconds(spawnObj, name, isMe)
             rem = tonumber(b.Duration.TotalSeconds()) or -1
         end
     end)
+    if rem < 0 then
+        rem = songRemainingSeconds(spawnObj, name)
+    end
     if rem < 0 and isMe then
+        local found, seconds = runtime.songWindowEffect(name)
+        if found then rem = seconds end
+    end
+    return rem
+end
+
+-- Short-duration healing-over-time spells are maintained during combat.
+-- Prefer the spell's healing subcategory; fall back to the explicit Heal
+-- kind with a timed beneficial spell for custom/emulator spell data.
+runtime.hotSpellCache = {}
+local function isMaintainableHoT(spellName, entry)
+    if not spellName or spellName == '' then return false end
+    local key = tostring(spellName):lower()
+    -- Project Triune: Celestial Health is a short-duration cleric HoT.
+    -- Its emulator spell metadata may not use the standard HoT category.
+    if key == 'celestial health' then return true end
+    local cached = runtime.hotSpellCache[key]
+    if cached ~= nil then return cached end
+    local hot = false
+    pcall(function()
+        local sp = mq.TLO.Spell(spellName)
+        if not sp or not sp() or not sp.Beneficial() then return end
+        local duration = tonumber(sp.Duration()) or 0
+        if duration <= 0 then return end
+        local category = tostring(sp.Category() or ''):lower()
+        local subcategory = tostring(sp.Subcategory() or ''):lower()
+        hot = category:find('heal over time', 1, true) ~= nil
+            or subcategory:find('heal over time', 1, true) ~= nil
+            or subcategory:find('hot', 1, true) ~= nil
+    end)
+    -- Entry kind is a user-configured fallback for custom HoTs whose spell
+    -- category is missing. Do not mistake ordinary long-term buffs for HoTs.
+    if not hot and entry and entry.kind == 'heal' then
         pcall(function()
-            local s = spawnObj.Song(name)
-            if s and s() and s.Duration and s.Duration.TotalSeconds then
-                rem = tonumber(s.Duration.TotalSeconds()) or -1
+            local sp = mq.TLO.Spell(spellName)
+            if sp and sp() and sp.Beneficial() then
+                local duration = tonumber(sp.Duration()) or 0
+                local ticks = tonumber(sp.Duration.Ticks and sp.Duration.Ticks()) or 0
+                hot = duration > 0 or ticks > 0
             end
         end)
     end
-    return rem
+    if hot then runtime.hotSpellCache[key] = true end
+    return hot
 end
 
 local function hasNamedBuff(spawnObj, name, isMe, minSec)
@@ -16609,23 +17234,30 @@ local function hasNamedBuff(spawnObj, name, isMe, minSec)
 
     if minSec > 0 then
         local rem = runtime.getBuffRemainingSeconds(spawnObj, name, isMe)
-        if rem >= 0 then
-            return rem > minSec
-        end
+        -- An existing effect below the refresh threshold is NOT active
+        -- for Missing Buff purposes. Do not fall through to name-only checks.
+        if rem >= 0 then return rem > minSec end
     end
 
     local found = false
     pcall(function()
-        local b = spawnObj.Buff(name)()
-        if b then found = true end
+        local b = spawnObj.Buff(name)
+        if runtime.effectMatches(b, name) then found = true end
     end)
-    if not found and isMe then
-        pcall(function()
-            local s = spawnObj.Song(name)()
-            if s then found = true end
-        end)
+    if not found then
+        found = hasNamedSong(spawnObj, name, minSec)
     end
     if found then return true end
+
+    if isMe then
+        local uiFound, seconds = runtime.songWindowEffect(name)
+        if uiFound then return minSec <= 0 or seconds < 0 or seconds > minSec end
+        for slot = 1, 120 do
+            local hit = false
+            pcall(function() hit = runtime.effectMatches(spawnObj.Buff(slot), name) end)
+            if hit then return true end
+        end
+    end
 
     -- Fallback: enumeration. Still works fine on OTHER spawns (group members,
     -- pets, mobs); only broken for self.
@@ -16929,6 +17561,61 @@ function runtime.isPetBuffActive(petId, name, minSec)
     return false
 end
 
+-- Suppression is checked independently of normal buff refresh thresholds.
+function runtime.hasSuppressionField(id)
+    if not id or id <= 0 then return false end
+    local function matches(value)
+        local n = tostring(value or ''):lower():gsub('%s*%([^()]*%)%s*$', ''):gsub('[^%a]', '')
+        return n == 'suppressionfield' or n == 'supressionfield'
+    end
+    local function scan(obj)
+        for _, member in ipairs({'Buff', 'Song', 'Debuff'}) do
+            local function check(index)
+                local hit = false
+                pcall(function()
+                    local e = obj[member](index)
+                    if matches(e.Name()) then hit = true end
+                end)
+                if not hit then pcall(function() hit = matches(obj[member](index).Spell.Name()) end) end
+                return hit
+            end
+            if check('Suppression Field') or check('Supression Field') then return true end
+            for i = 1, 120 do if check(i) then return true end end
+        end
+        return false
+    end
+    if id == mq.TLO.Me.ID() then
+        for _, window in ipairs({'BuffWindow', 'ShortDurationBuffWindow'}) do
+            local hit = false
+            pcall(function()
+                local w = mq.TLO.Window(window).FirstChild
+                for i = 1, 300 do
+                    if not w() then break end
+                    if matches(w.Tooltip()) then hit = true; break end
+                    w = w.Next
+                end
+            end)
+            if hit then return true end
+        end
+        return scan(mq.TLO.Me)
+    end
+    if mq.TLO.Target.ID() == id and scan(mq.TLO.Target) then return true end
+    local count = tonumber(mq.TLO.Group.Members()) or 0
+    for i = 1, count do
+        local m = mq.TLO.Group.Member(i)
+        if m.ID() == id and scan(m) then return true end
+    end
+    return scan(mq.TLO.Spawn(id))
+end
+
+function runtime.rebuffSuppressed(entry, id)
+    if not entry then return false end
+    local missing = entry.when == 'missing buff' or
+        ((entry.trigger_join == 'And' or entry.trigger_join == 'Or') and entry.when2 == 'missing buff')
+    if not missing then return false end
+    return runtime.hasSuppressionField(mq.TLO.Me.ID()) or runtime.hasSuppressionField(id)
+end
+
 local function buffActive(id, name, minSec)
     local function tloTrue(fn)
         local hit = false
@@ -16936,11 +17623,10 @@ local function buffActive(id, name, minSec)
         return hit
     end
     if not id or id == 0 then return false end
+    if name == 'Suppression Field' then return runtime.hasSuppressionField(id) end
     minSec = tonumber(minSec) or 0
     if id == mq.TLO.Me.ID() then
-        if hasNamedBuff(mq.TLO.Me, name, true, minSec) then return true end
-        if minSec == 0 and tloTrue(function() return mq.TLO.Me.Song(name)() end) then return true end
-        return false
+        return hasNamedBuff(mq.TLO.Me, name, true, minSec)
     end
     -- Pet buff detection: primary pet, player-owned pet, or any pet spawn.
     -- The tracked-pet table is checked first (no TLO), and the expensive
@@ -16978,7 +17664,6 @@ local function buffActive(id, name, minSec)
             local cached = runtime.groupBuffStatus(id, name, minSec)
             if cached ~= nil then return cached end
             if hasNamedBuff(m, name, false, minSec) then return true end
-            if minSec == 0 and tloTrue(function() return m.Song(name)() end) then return true end ---@diagnostic disable-line: undefined-field
             return false
         end
     end
@@ -17011,7 +17696,9 @@ function runtime.isNpcSpellActive(id, spellName)
     return false
 end
 
-local function hasSpellReagents(spellName)
+local function hasSpellReagents(spellName, cls)
+    -- Bard instrument requirements are not consumable inventory reagents.
+    if cls == 'Brd' then return true end
     if not spellName or spellName == '' then return true end
     local has = true
     pcall(function()
@@ -17146,6 +17833,9 @@ end
 
 -- Returns true if an action (spell, AA, disc, skill) is detrimental (offensive).
 function runtime.isDetrimentalAction(name, targetToken, entry)
+    if entry and entry.cls == 'Brd' and (entry.when == 'missing buff' or
+        (entry.trigger_join ~= nil and entry.trigger_join ~= 'Only' and entry.when2 == 'missing buff'))
+        and (targetToken == 'None' or tostring(targetToken or ''):match('^F:')) then return false end
     local k = entry and entry.kind
     return isDetrimentalSpell(name, nil, k, targetToken)
 end
@@ -17556,7 +18246,7 @@ runtime.BOX_BUFF_REQUEST_TTL = 120 -- seconds a queued request stays valid
 
 function runtime.isFriendlyBuffToken(token)
     local b = baseTok(token)
-    return b == 'Myself' or b == 'Main Assist' or b == 'Tank' or b == 'Lowest-HP Ally'
+    return b:sub(1, 14) == 'Group Member: ' or b == 'Myself' or b == 'Main Assist' or b == 'Tank' or b == 'Lowest-HP Ally'
         or b == 'Me, then Group' or b == 'Group, then Me' or b == 'Whole Group'
 end
 
@@ -17620,7 +18310,7 @@ function runtime.nextBoxBuffCast()
             while #req.pending > 0 do
                 local c = req.pending[1]
                 local tries = (req.tries[c.entry.spell] or 0)
-                if tries >= 8 or buffActive(id, c.entry.spell) then -- a swap + cast takes a few passes
+                if tries >= 8 or buffActive(id, c.entry.spell) or buffActive(id, 'Suppression Field') then -- a swap + cast takes a few passes
                     table.remove(req.pending, 1)
                 else
                     req.tries[c.entry.spell] = tries + 1
@@ -17669,6 +18359,34 @@ function runtime.maPcId()
     local id = resolve()
     runtime.maPcIdCache = { tick = runtime.tickSerial, id = id, maId = ctrl.ma_id, maName = ctrl.ma_name }
     return id
+end
+
+-- Resolve the designated Main Tank for all friendly Tank spell/AA targets.
+-- An unset MT uses the Main Assist; a selected but unavailable MT does not
+-- silently redirect heals to someone else.
+function runtime.mtPcId()
+    if not ctrl or ((ctrl.mt_id or 0) <= 0 and (ctrl.mt_name or '') == '') then
+        return runtime.maPcId()
+    end
+    local id = tonumber(ctrl.mt_id) or 0
+    if id > 0 then
+        local valid = false
+        pcall(function()
+            local s = mq.TLO.Spawn(id)
+            valid = s and s() and s.Type() == 'PC'
+                and isSpawnAlive(id)
+                and ((ctrl.mt_name or '') == '' or s.CleanName():lower() == ctrl.mt_name:lower())
+        end)
+        if valid then return id end
+    end
+    if (ctrl.mt_name or '') ~= '' then
+        local found = findMaPcId(ctrl.mt_name)
+        if found and found > 0 then
+            ctrl.mt_id = found
+            return found
+        end
+    end
+    return nil
 end
 
 function runtime.targetIsEngaged(id)
@@ -18465,6 +19183,21 @@ end
 function runtime.resolvePetTargetId(when, spellName, cls, pct)
     local allPets = getAllMyPets()
     if #allPets == 0 then return nil end
+    -- A pet with Suppression Field must never be selected for a missing buff.
+    -- This also handles the single-pet case.
+    if when == 'missing buff' and spellName and spellName ~= '' then
+        local minSec = (not isCombat() and ctrl and tonumber(ctrl.buff_refresh_sec) or 0) or 0
+        for _, pid in ipairs(allPets) do
+            if not buffActive(pid, 'Suppression Field') then
+                local pkey = sungKey(spellName, pid)
+                if (not runtime.sungBuffs[pkey] or runtime.bardSongDropped(pkey, pid, spellName))
+                    and not buffActive(pid, spellName, minSec) then
+                    return pid
+                end
+            end
+        end
+        return nil
+    end
     if #allPets == 1 then return allPets[1] end
 
     -- HP-based condition (healing): find lowest HP% pet among all player pets
@@ -18479,18 +19212,6 @@ function runtime.resolvePetTargetId(when, spellName, cls, pct)
             end
         end
         return lowestPetId or allPets[1]
-    end
-
-    -- Buff condition: find pet missing the buff
-    if when == 'missing buff' and spellName and spellName ~= '' then
-        local minSec = (not isCombat() and ctrl and tonumber(ctrl.buff_refresh_sec) or 0) or 0
-        for _, pid in ipairs(allPets) do
-            local pkey = sungKey(spellName, pid)
-            if (not runtime.sungBuffs[pkey] or runtime.bardSongDropped(pkey, pid, spellName)) and not buffActive(pid, spellName, minSec) then
-                return pid
-            end
-        end
-        return allPets[1]
     end
 
     -- Cure condition: find pet with affliction
@@ -18514,6 +19235,66 @@ function runtime.resolvePetTargetId(when, spellName, cls, pct)
     end
 
     return allPets[1]
+end
+
+-- Find living pets owned by other members of our group.
+function runtime.resolveGroupPetTargetId(when, spellName, pct)
+    local owners, pets, seen = {}, {}, {}
+    local count = tonumber(mq.TLO.Group.Members() or 0) or 0
+    for i = 1, count do
+        pcall(function()
+            local member = mq.TLO.Group.Member(i)
+            local id = tonumber(member.ID() or 0) or 0
+            if id > 0 then
+                owners[id] = true
+                local petId = tonumber(member.Pet.ID() or 0) or 0
+                if petId > 0 and not seen[petId] and isSpawnAlive(petId) then
+                    seen[petId] = true
+                    pets[#pets + 1] = petId
+                end
+            end
+        end)
+    end
+    if not next(owners) then return nil end
+
+    -- Also find additional pets on multi-pet servers, where Member.Pet
+    -- exposes only the primary pet.
+    local countNearby = tonumber(mq.TLO.SpawnCount('pet radius 200')() or 0) or 0
+    for i = 1, math.min(countNearby, 512) do
+        pcall(function()
+            local spawn = mq.TLO.NearestSpawn(i, 'pet radius 200')
+            local id = tonumber(spawn.ID() or 0) or 0
+            local master = tonumber(spawn.Master.ID() or 0) or 0
+            if id > 0 and owners[master] and not seen[id] and isSpawnAlive(id) then
+                seen[id] = true
+                pets[#pets + 1] = id
+            end
+        end)
+    end
+    if #pets == 0 then return nil end
+
+    if when == 'HP <=' or when == 'target HP <=' or when == 'my HP <=' then
+        table.sort(pets, function(a, b) return pctHP(a) < pctHP(b) end)
+    elseif when == 'missing buff' and spellName and spellName ~= '' then
+        for _, id in ipairs(pets) do
+            if not buffActive(id, spellName) and not buffActive(id, 'Suppression Field') then
+                return id
+            end
+        end
+        return nil
+    else
+        local checks = {
+            ['has Poison'] = isPoisoned,
+            ['has Disease'] = isDiseased,
+            ['has Poison/Disease'] = isPoisonedOrDiseased,
+        }
+        local check = checks[when]
+        if check then
+            for _, id in ipairs(pets) do if check(id) then return id end end
+            return nil
+        end
+    end
+    return pets[1]
 end
 
 function runtime.resolveAllEnemiesTargetId(spellName, when, pct, cls, extra)
@@ -18584,7 +19365,7 @@ function runtime.resolveAllEnemiesTargetId(spellName, when, pct, cls, extra)
                                         end
                                         if not spellActive then
                                             local condMet = true
-                                            if when and when ~= '' and when ~= 'always' then
+                                            if when and when ~= '' and (when ~= 'always' or (extra and extra.trigger_join ~= nil and extra.trigger_join ~= 'Only')) then
                                                 condMet = runtime.conditionMet(when, pct, spellName, id, cls, 'E: All Enemies', extra)
                                             end
                                             if condMet then
@@ -18806,7 +19587,7 @@ function runtime.anyGroupMemberId(token, when, pct, spellName, cls, extra)
     local selfId = 0
     pcall(function() selfId = mq.TLO.Me.ID() or 0 end)
     local candidates, seen = {}, {}
-    local selfOnly = when == 'my HP <=' or when == 'my Mana <='
+    local selfOnly = when == 'my HP <=' or when == 'my HP >=' or when == 'my Mana <=' or when == 'my Mana >='
     local selfFirst = baseTok(token) == 'Me, then Group'
     local cureKind = type(when) == 'string' and when:match('^has (.+)$')
     local cure = AFFLICTION_MEMBERS[cureKind] ~= nil or cureKind == 'Poison/Disease'
@@ -18864,6 +19645,8 @@ end
 
 function runtime.resolveTargetId(token, cls, when, spellName, pct, extra)
     local b = baseTok(token)
+    -- None uses self only as an internal bookkeeping ID; never selects self.
+    if b == 'None' then return mq.TLO.Me.ID() end
     local id
     if when == 'ally is Dead' then
         -- a rez has to target the corpse, which every other branch rejects
@@ -18871,14 +19654,31 @@ function runtime.resolveTargetId(token, cls, when, spellName, pct, extra)
     end
     if b == 'Myself' or b == 'Whole Group' then
         id = mq.TLO.Me.ID()
-    elseif b == 'Main Assist' or b == 'Tank' then
+    elseif b == 'Main Assist' then
         id = runtime.maPcId()
+    elseif b == 'Tank' then
+        id = runtime.mtPcId()
+    elseif b:sub(1, 14) == 'Group Member: ' then
+        local wanted = b:sub(15)
+        pcall(function()
+            local count = tonumber(mq.TLO.Group.Members()) or 0
+            for i = 1, count do
+                local m = mq.TLO.Group.Member(i)
+                if m and m.Name() and m.Name():lower() == wanted:lower() then
+                    id = tonumber(m.ID()) or 0
+                    break
+                end
+            end
+        end)
+        -- Never fall back to the current target if this group member is absent.
     elseif b == 'Lowest-HP Ally' then
         id = runtime.lowestHpAlly(nil, true)
     elseif b == 'Me, then Group' or b == 'Group, then Me' then
         id = runtime.anyGroupMemberId(token, when, pct, spellName, cls, extra)
     elseif b == 'Pet' then
         id = runtime.resolvePetTargetId(when, spellName, cls, pct)
+    elseif b == 'Group Pets' then
+        id = runtime.resolveGroupPetTargetId(when, spellName, pct)
     elseif b == 'Current Target' then
         id = mq.TLO.Target.ID()
     elseif b == 'Assist Target' then
@@ -18963,7 +19763,12 @@ local function bardSongDropped(key, targetId, spellName)
         st.missingSince = nil
         return false
     end
-    if not st.seen then return false end
+    if not st.seen then
+        if st.other or os.time() - (st.wallAt or os.time()) < 30 then return false end
+        runtime.sungBuffs[key] = nil
+        if ctrl.debug_mode then print('[Triune bard] ' .. spellName .. ' not detected; retrying after 30s.') end
+        return true
+    end
     st.missingSince = st.missingSince or now
     if (now - st.missingSince) < BARD_DROP_GRACE then return false end
     runtime.sungBuffs[key] = nil
@@ -19006,10 +19811,13 @@ function runtime.reconcileSungBuffs()
     end
 end
 
-function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
+function runtime.singleConditionMet(when, pct, spellName, targetId, cls, token, extra)
     pct = tonumber(pct) or 0
     if pct <= 0 then return false end
     if when == 'always' then return true end
+    if baseTok(token) == 'None' then
+        if when == 'HP <=' or when == 'target HP <=' or when == 'target HP between' or when == 'ally is Dead' or when == 'add is loose' then return false end
+    end
     if when == 'in combat' or when == 'twist while fighting' then return isCombat() end
 
     -- Self-preservation and emergency abilities (Feign Death, Death Peace, Imitate Death, Mend, Bind Wound) ALWAYS evaluate the player's own HP
@@ -19020,6 +19828,14 @@ function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
     end
 
     if when == 'my Mana <=' then return (mq.TLO.Me.PctMana() or 100) <= pct end
+    if when == 'my Mana >=' then
+        local mana = tonumber(mq.TLO.Me.PctMana())
+        return mana ~= nil and mana >= pct
+    end
+    if when == 'my HP >=' then
+        local hp = tonumber(mq.TLO.Me.PctHPs())
+        return hp ~= nil and hp >= pct
+    end
     if when == 'my HP <=' then
         local myMet = pctHP(mq.TLO.Me.ID()) <= pct
         if not runtime.isDetrimentalAction(spellName, token, extra) and token and baseTok(token) ~= 'Myself' and targetId and targetId > 0 and targetId ~= mq.TLO.Me.ID() and not isHostileTarget(targetId) then
@@ -19042,7 +19858,12 @@ function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
         return thp >= minHp and thp <= pct
     end
     if when == 'missing buff' then
+        local hot = cls ~= 'Brd' and isMaintainableHoT(spellName, extra)
+        -- Normal buffs remain downtime-only; healing-over-time effects can
+        -- refresh while fighting or while nearby enemies have aggro.
+        if not hot and cls ~= 'Brd' and (isCombat() or (runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat())) then return false end
         if not targetId or targetId <= 0 or not isSpawnAlive(targetId) then return false end
+        if buffActive(targetId, 'Suppression Field') then return false end
         if bardKeepSinging(extra) then return true end -- sung continuously, never gated on the effect
         local effectName = spellName
         local sp = runtime.actionSpell(spellName, extra)
@@ -19061,14 +19882,47 @@ function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
             return false
         end
         local key = sungKey(effectName, targetId)
-        if runtime.sungBuffs[key] and not bardSongDropped(key, targetId, effectName) then return false end -- already sung this life
+        -- HoTs must not inherit the once-per-life song/buff latch.
+        if not hot and runtime.sungBuffs[key] and not bardSongDropped(key, targetId, effectName) then return false end
         local minSec = (not isCombat() and ctrl and tonumber(ctrl.buff_refresh_sec) or 0) or 0
-        return not buffActive(targetId, effectName, minSec)
+        -- HoTs refresh with five seconds left rather than the global
+        -- long-duration buff threshold (usually 45 seconds).
+        if hot then minSec = 5 elseif cls == 'Brd' then minSec = 0 end
+        local active = buffActive(targetId, effectName, minSec)
+        -- Emulator buff/song TLOs may not expose this effect. After a cast,
+        -- use its expected duration as a fallback rather than recasting nonstop.
+        if hot and not active then
+            local perTarget = runtime.npcSpellLastCast and runtime.npcSpellLastCast[targetId]
+            local castAt = perTarget and perTarget[spellName]
+            if castAt then
+                local durationSec = 0
+                pcall(function()
+                    durationSec = (tonumber(mq.TLO.Spell(spellName).Duration()) or 0) * 6
+                end)
+                local holdSec = durationSec > 5 and math.max(5, durationSec - 5) or 20
+                if os.clock() - castAt < holdSec then active = true end
+            end
+        end
+        if ctrl.debug_mode then
+            runtime.hotDiagAt = runtime.hotDiagAt or {}
+            local now = os.clock()
+            local diagKey = tostring(spellName) .. ':' .. tostring(targetId)
+            if hot and now - (runtime.hotDiagAt[diagKey] or -100) > 5 then
+                runtime.hotDiagAt[diagKey] = now
+                print(string.format('[Triune HoT] %s target=%d remaining=%s refresh=%ds active=%s',
+                    tostring(spellName), targetId,
+                    tostring(runtime.getBuffRemainingSeconds(mq.TLO.Spawn(targetId), spellName, false)),
+                    minSec, tostring(active)))
+            end
+        end
+        return not active
     end
     -- Pet-summon gems: this server keeps a separate simultaneous pet per pet
     -- class, so this asks whether THIS gem's own class has a living tracked pet
     -- (see isPetMissingForClass) -- never the single-slot Me.Pet.
     if when == 'missing pet' then
+        -- Resummon pets only after combat and nearby aggro have cleared.
+        if isCombat() or (runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat()) then return false end
         return isPetMissingForClass(cls)
     end
     if when == 'ally is Dead' then
@@ -19135,6 +19989,22 @@ function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
         end)
         return onMe
     end
+    if when == 'Lost Aggro' then
+        -- Project Triune exposes the current enemy's target via Me.TargetOfTarget.ID.
+        -- Evaluate current ownership directly; a history transition can be missed
+        -- when this ability's trigger is not evaluated while we hold aggro.
+        if not isCombat() then return false end
+        local myId = tonumber(mq.TLO.Me.ID()) or 0
+        if myId <= 0 then return false end
+        local enemyId = tonumber(mq.TLO.Target.ID()) or 0
+        if enemyId <= 0 or not isHostileTarget(enemyId) then return false end
+        local totId = 0
+        pcall(function()
+            totId = tonumber(mq.TLO.Me.TargetOfTarget.ID()) or 0
+        end)
+        -- An unavailable ToT is unknown, not lost aggro.
+        return totId > 0 and totId ~= myId
+    end
     if when == 'my Aggro >=' then
         local aggro = 0
         pcall(function()
@@ -19152,10 +20022,25 @@ function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
     return true
 end
 
+function runtime.conditionMet(when, pct, spellName, targetId, cls, token, extra)
+    if runtime.rebuffSuppressed(extra or { when = when }, targetId) then return false end
+    if (tonumber(pct) or 0) <= 0 then return false end
+    local first = runtime.singleConditionMet(when, pct, spellName, targetId, cls, token, extra)
+    local join = extra and extra.trigger_join
+    if join ~= 'And' and join ~= 'Or' then return first end
+    if join == 'And' and not first then return false end
+    if join == 'Or' and first then return true end
+    local second = setmetatable({ min_hp = tonumber(extra.min_hp2) or 20 }, { __index = extra })
+    return runtime.singleConditionMet(extra.when2 or 'always', tonumber(extra.pct2) or 100, spellName, targetId, cls, token, second)
+end
+
 -- ============================================================================
 -- Spell Fail-Count & Lockout System (Target-aware, categorized failure policies)
 -- ============================================================================
 local function onFailureEvent(reason, evSpell, evTarget)
+    runtime.noteMezResult(evSpell or castTracker.activeSpell or castTracker.lastSpell, evTarget or castTracker.activeTargetId or castTracker.lastTargetId, 'failed: ' .. tostring(reason))
+    local failedId = tonumber(evTarget or castTracker.activeTargetId or castTracker.lastTargetId) or 0
+    if runtime.mezLandedAnnouncements then runtime.mezLandedAnnouncements[failedId] = nil end
     castTracker.onFailureEvent(reason, ctrl and ctrl.cast_max_retries or 2, ctrl and ctrl.cast_lockout_sec or 30, evSpell, evTarget)
 end
 
@@ -19180,6 +20065,7 @@ mq.event('TriuneNoTakeHold3', '#*#Your spell would not have taken hold#*#', func
 -- #1# here is a phrase ("changes in its attack speed", "snare spells"), not a spell name
 mq.event('TriuneImmuneSpell1', 'Your target is immune to #*#', function() onFailureEvent('target immune') end)
 mq.event('TriuneImmuneSpell2', '#*#Your target cannot be mezzed#*#', function() onFailureEvent('target immune') end)
+mq.event('TriuneImmuneSpell3', 'Your target cannot be mesmerized#*#', function() onFailureEvent('target immune') end)
 mq.event('TriuneDeadTargetSpell', '#*#dead target#*#', function() onFailureEvent('dead target') end)
 mq.event('TriuneCantCast', '#*#cast spells while#*#', function() onFailureEvent('cannot cast') end)
 mq.event('TriuneResisted1', '#1# resisted your #2#!', function(_, tgt, sp) onFailureEvent('resisted', sp) end)
@@ -19189,7 +20075,46 @@ mq.event('TriuneNoMana', '#*#enough mana#*#', function() onFailureEvent('insuffi
 mq.event('TriunePetExists1', '#*#cannot have more than one pet#*#', function() onPetSummonRefused() end)
 mq.event('TriunePetExists2', '#*#already have a pet#*#', function() onPetSummonRefused() end)
 
+-- Project Triune automatically dispatches pets when an offensive spell lands,
+-- even with greater hold enabled. Pet dialogue is the reliable evidence of
+-- this server-side action, unlike casting-finished or generic damage messages.
+-- Only recall in paused Manual mode, once per group of pet assist messages.
+function runtime.pausedManualPetAssist(line)
+    if not ctrl or ctrl.mode ~= 'Manual' or ctrl.running or mq.TLO.Me.Combat() then return end
+    if not line or not line:find("Assisting you with", 1, true) then return end
+    local now = (mq.gettime and mq.gettime() or math.floor(os.clock() * 1000))
+    if now - (runtime.pausedManualPetRecallAt or -100000) < 750 then return end
+    runtime.pausedManualPetRecallAt = now
+    mq.cmd('/say #petcmd back all')
+end
+mq.event('TriunePausedManualPetAssist', "#1# tells you, 'Assisting you with #*#", function(line)
+    runtime.pausedManualPetAssist(line)
+end)
+
+
+-- Optional BoxChat announcement for individual spell gems and AAs.
+function runtime.announceBCA(entry, abilityName, targetId)
+    if ctrl.bc_announcements_enabled == false or not entry or entry.bca ~= true then return end
+    local targetName = 'Unknown'
+    local tid = tonumber(targetId) or 0
+    if tid > 0 then
+        pcall(function()
+            local spawn = mq.TLO.Spawn(tid)
+            if spawn and spawn() then
+                targetName = tostring(spawn.CleanName() or spawn.Name() or 'Unknown')
+            end
+        end)
+    end
+    -- Remove chat-command separators/newlines from externally supplied names.
+    local safeAbility = tostring(abilityName or ''):gsub('[\r\n;]', ' ')
+    local safeTarget = targetName:gsub('[\r\n;]', ' ')
+    mq.cmdf('/bc Casting %s on %s (%d)', safeAbility, safeTarget, tid)
+end
+
 function runtime.castGem(i, g, id)
+    if runtime.rebuffSuppressed(g, id) then return false end
+    if g and g.when == 'missing buff' and g.cls ~= 'Brd' and not isMaintainableHoT(g.spell, g) and runtime.buffPullHoldNote then if not runtime.prepareRebuffApproach() then return false end end
+    if g and g.when == 'missing buff' and id and buffActive(id, 'Suppression Field') then return false end
     local isFD = isFeignDeathAbility(g and g.spell)
     if not isFD and (isSitting() or isDucking()) then
         mq.cmd('/stand')
@@ -19201,7 +20126,7 @@ function runtime.castGem(i, g, id)
         local currentCasts = (runtime.npcCastCounts and runtime.npcCastCounts[id] and runtime.npcCastCounts[id][g.spell]) or 0
         if currentCasts >= maxC then return false end
     end
-    if not hasSpellReagents(g.spell) then
+    if not hasSpellReagents(g.spell, g.cls) then
         if ctrl.debug_mode and (os.clock() - (runtime.lastReagentDiagAt or 0)) > 10.0 then
             runtime.lastReagentDiagAt = os.clock()
             print(string.format('\ar[Triune]\ax Cannot cast Gem %d "%s" -- missing required reagent components!', i, g.spell))
@@ -19229,7 +20154,7 @@ function runtime.castGem(i, g, id)
     local dur = 0
     pcall(function() dur = tonumber(sp.Duration()) or 0 end)
     dur = tonumber(dur) or 0
-    if dur > 0 and buffActive(id, g.spell) and not bardKeepSinging(g) then
+    if dur > 0 and not g.manual_rebuff and buffActive(id, g.spell) and not bardKeepSinging(g) then
         return false
     end
 
@@ -19241,7 +20166,8 @@ function runtime.castGem(i, g, id)
     local orig = mq.TLO.Target.ID() or 0
     local wasAttacking = mq.TLO.Me.Combat()
     local hostileTarget = (orig > 0 and isHostileTarget and isHostileTarget(orig)) == true
-    local keepHostile = castThroughHostileTarget(selfCast, hostileTarget, runtime.isRedirectableHeal(g.spell, g, sp))
+    local keepHostile = baseTok(g.target) == 'None' or baseTok(g.target) ~= 'Lowest-HP Ally'
+        and castThroughHostileTarget(selfCast, hostileTarget, runtime.isRedirectableHeal(g.spell, g, sp))
     local needsTarget = (orig ~= id) and not keepHostile
     if needsTarget and not runtime.setTarget(id, g.when == 'ally is Dead') then return false end
 
@@ -19282,6 +20208,9 @@ function runtime.castGem(i, g, id)
             return false
         end
     end
+    runtime.noteMezAttempt(g.spell, id, 'Gem')
+    runtime.queueMezLandedAnnouncement(g, g.spell, id)
+    runtime.announceBCA(g, g.spell, id)
     mq.cmdf('/cast "%s"', g.spell)
     runtime.lastCast[key] = os.clock()
     if g.when == 'ally is Dead' and ctrl and ctrl.auto_group_rez == true
@@ -19332,8 +20261,8 @@ function runtime.castGem(i, g, id)
         castMs = tonumber(castMs) or 0
         if castMs <= 0 or castMs > 6000 then castMs = 2000 end
         runtime.pendingBardSong = {
-            spell = g.spell, id = id, beneficial = sp.Beneficial() == true, keep = bardKeepSinging(g),
-            since = os.clock(), deadline = os.clock() + (sp.Beneficial() and 4.0 or ((castMs + 300) / 1000)),
+            spell = g.spell, id = id, beneficial = not isDet, keep = bardKeepSinging(g),
+            since = os.clock(), deadline = os.clock() + (not isDet and 4.0 or ((castMs + 300) / 1000)),
         }
     end
     if orig ~= id and not keepHostile then
@@ -19353,6 +20282,8 @@ function runtime.castGem(i, g, id)
 end
 
 function runtime.fireAA(name, a, id)
+    if runtime.rebuffSuppressed(a, id) then return false end
+    if a and a.when == 'missing buff' and id and buffActive(id, 'Suppression Field') then return false end
     if not name or name == '' then return false end
     if type(name) == 'string' then name = name:match('^%s*(.-)%s*$') end
     if not name or name == '' then return false end
@@ -19365,10 +20296,25 @@ function runtime.fireAA(name, a, id)
     local now = os.clock()
     if runtime.lastCast[key] and now < (tonumber(runtime.lastCast[key]) or 0) then return false end
     local aa = mq.TLO.Me.AltAbility(name)
-    if not aa() then return false end
-    local aaRank = tonumber(aa.Rank() or 0) or 0
-    if aaRank <= 0 then return false end
-    if not mq.TLO.Me.AltAbilityReady(name)() then return false end
+    local aaID
+    if name == 'Alternately Advanced Fireworks' then
+        aa, aaID = runtime.fireworkAA()
+        if not aa or aaID <= 0 then return false end
+        local ready = mq.TLO.Me.AltAbilityReady(name)()
+        if not ready then ready = mq.TLO.Me.AltAbilityReady(aaID)() end
+        if not ready then return false end
+    else
+        if not aa() then return false end
+        local aaRank = tonumber(aa.Rank() or 0) or 0
+        if aaRank <= 0 then return false end
+        if not mq.TLO.Me.AltAbilityReady(name)() then return false end
+        aaID = aa.ID()
+    end
+    local maxC = tonumber(a and a.max_casts) or 0
+    if maxC > 0 and id and id > 0 then
+        local currentCasts = (runtime.npcCastCounts and runtime.npcCastCounts[id] and runtime.npcCastCounts[id][name]) or 0
+        if currentCasts >= maxC then return false end
+    end
     local ok, sp = pcall(function() return aa.Spell end)
     local castMs = 0
     if ok and sp and sp() then
@@ -19389,7 +20335,8 @@ function runtime.fireAA(name, a, id)
     local orig = mq.TLO.Target.ID() or 0
     local wasAttacking = mq.TLO.Me.Combat()
     local hostileTarget = (orig > 0 and isHostileTarget and isHostileTarget(orig)) == true
-    local keepHostile = castThroughHostileTarget(selfCast, hostileTarget, runtime.isRedirectableHeal(name, a, ok and sp or nil))
+    local keepHostile = baseTok(a and a.target) == 'None' or baseTok(a and a.target) ~= 'Lowest-HP Ally'
+        and castThroughHostileTarget(selfCast, hostileTarget, runtime.isRedirectableHeal(name, a, ok and sp or nil))
     local needsTarget = (orig ~= id) and not keepHostile
     if needsTarget and not runtime.setTarget(id) then return false end
     clearCursor()
@@ -19423,7 +20370,15 @@ function runtime.fireAA(name, a, id)
         castTracker.targetRequired = isDet or isTargetRequiredSpell(ok and sp or name) or selfCast
     end
     castTracker.castStartTime  = now
-    mq.cmdf('/alt act %d', aa.ID())
+    runtime.noteMezAttempt(name, id, 'AA')
+    runtime.queueMezLandedAnnouncement(a, name, id)
+    runtime.announceBCA(a, name, id)
+    mq.cmdf('/alt act %d', aaID)
+    if id and id > 0 then
+        runtime.npcCastCounts = runtime.npcCastCounts or {}
+        runtime.npcCastCounts[id] = runtime.npcCastCounts[id] or {}
+        runtime.npcCastCounts[id][name] = ((runtime.npcCastCounts[id][name]) or 0) + 1
+    end
 
     local aaReuse = 0
     pcall(function()
@@ -19550,8 +20505,8 @@ function runtime.aaTabOrder()
     if c and c.sig == sig then return c.order end
     local order, n = {}, 0
     for _, tier in ipairs({ 'short', 'mid', 'burn' }) do
-        for _, cls in ipairs(myClasses or {}) do
-            for sec, list in pairs(DATA.aas[cls] or {}) do
+        for _, cls in ipairs(runtime.aaDisplayClasses()) do
+            for sec, list in pairs(runtime.aaDisplayData(cls)) do
                 local isTuple = type(list) == 'table' and type(list[1]) == 'string' and tonumber(list[2]) ~= nil
                 local secNum = isTuple and tonumber(list[2]) or tonumber(sec) or 60
                 if aaTier(secNum) == tier and type(list) == 'table' then
@@ -19726,6 +20681,8 @@ runtime.isSkillReady = function(name)
 end
 
 runtime.fireDisc = function(name, a, id)
+    if runtime.rebuffSuppressed(a, id) then return false end
+    if baseTok(a and a.target) == 'None' then id = mq.TLO.Me.ID() end
     if isSitting() or isDucking() then
         mq.cmd('/stand')
     end
@@ -19792,6 +20749,7 @@ runtime.fireDisc = function(name, a, id)
 end
 
 runtime.fireSkill = function(name, a, id)
+    if runtime.rebuffSuppressed(a, id) then return false end
     if not name or name == '' then return false end
     local isFD = isFeignDeathAbility(name)
     if not isFD and (isSitting() or isDucking()) then
@@ -19799,6 +20757,7 @@ runtime.fireSkill = function(name, a, id)
     end
     if not runtime.isSkillReady(name) then return false end
 
+    if baseTok(a and a.target) == 'None' then id = mq.TLO.Me.ID() end
     id = id or (a and runtime.resolveTargetId(a.target, a.cls, a.when, name, tonumber(a.pct) or 100)) or mq.TLO.Target.ID() or mq.TLO.Me.ID()
     local selfCast = (id == mq.TLO.Me.ID())
     local orig = mq.TLO.Target.ID() or 0
@@ -19879,6 +20838,7 @@ function runtime.isClickieReady(c)
 end
 
 runtime.useClickie = function(c, id)
+    if runtime.rebuffSuppressed(c, id) then return false end
     if not c or not c.name or c.name == '' then return false end
     local effName = (c.spell and c.spell ~= '') and c.spell or c.name
     if castTracker.isLockedOut(effName, id, c.kind) then return false end
@@ -19906,13 +20866,13 @@ runtime.useClickie = function(c, id)
         effectName = sp.Name() or effName
         dur = tonumber(sp.Duration()) or 0
     end)
-    if dur > 0 and buffActive(id, effectName) then return false end
+    if dur > 0 and not c.manual_rebuff and buffActive(id, effectName) then return false end
 
     local selfCast = (id == mq.TLO.Me.ID())
     local orig = mq.TLO.Target.ID() or 0
     local wasAttacking = mq.TLO.Me.Combat()
     local hostileTarget = (orig > 0 and isHostileTarget and isHostileTarget(orig)) == true
-    local keepHostile = castThroughHostileTarget(selfCast, hostileTarget, runtime.isRedirectableHeal(effName, c, sp))
+    local keepHostile = baseTok(c.target) == 'None' or castThroughHostileTarget(selfCast, hostileTarget, runtime.isRedirectableHeal(effName, c, sp))
     local needsTarget = (orig ~= id) and not keepHostile
     if needsTarget and not runtime.setTarget(id) then return false end
 
@@ -20070,7 +21030,7 @@ function runtime.processHealPriority()
                                             pcall(function() dur = tonumber(sp.Duration()) or 0 end)
                                             hotUp = (tonumber(dur) or 0) > 0 and buffActive(id, g.spell) and not bardKeepSinging(g)
                                         end
-                                        if ready and not throttled and not hotUp and curMana >= spMana and hasSpellReagents(g.spell) then
+                                        if ready and not throttled and not hotUp and curMana >= spMana and hasSpellReagents(g.spell, g.cls) then
                                             -- A corpse's zero HP must not outrank a living emergency.
                                             local targetHp = isGroupRez and 100 or (pctHP(id) or 100)
                                             eligibleHeals[#eligibleHeals + 1] = {
@@ -20314,31 +21274,9 @@ pursuit.NAV_CONST = {
 }
 
 local function maxMeleeDistance(id)
-    local NAV_CONST = pursuit.NAV_CONST
-    local userDist = (ctrl and ctrl.melee_dist) or NAV_CONST.MELEE_RANGE
-    local spawnReach = 0
-    if id and id > 0 then
-        pcall(function()
-            local s = mq.TLO.Spawn(id)
-            if s and s() then
-                spawnReach = tonumber(s.MaxRangeTo()) or tonumber(s.MaxMeleeTo()) or 0
-            end
-        end)
-        if spawnReach <= 0 then
-            pcall(function()
-                local t = mq.TLO.Target
-                if t() and t.ID() == id then
-                    spawnReach = tonumber(t.MaxRangeTo()) or tonumber(t.MaxMeleeTo()) or 0
-                end
-            end)
-        end
-    end
-    -- If target is an oversized mob (dragon, giant, etc.) with a huge physical hitbox reach
-    -- exceeding the user's configured distance, expand reach to prevent clipping inside the model
-    if spawnReach > 18 and spawnReach > userDist then
-        return spawnReach
-    end
-    return userDist
+    -- Respect the configured melee distance. Spawn.MaxRangeTo() is the
+    -- target's hitbox reach, not the player's requested stopping distance.
+    return math.max(5, tonumber(ctrl and ctrl.melee_dist) or pursuit.NAV_CONST.MELEE_RANGE)
 end
 runtime.maxMeleeDistance = maxMeleeDistance
 
@@ -20359,30 +21297,9 @@ runtime.rangedApproachDist = rangedApproachDist
 
 -- Melee approach distance (the Melee style branch of desiredRange).
 local function meleeDesiredRange(id)
-    local NAV_CONST = pursuit.NAV_CONST
-    local userDist = (ctrl and ctrl.melee_dist) or NAV_CONST.MELEE_RANGE
-    local spawnReach = 0
-    if id and id > 0 then
-        pcall(function()
-            local s = mq.TLO.Spawn(id)
-            if s and s() then
-                spawnReach = tonumber(s.MaxRangeTo()) or tonumber(s.MaxMeleeTo()) or 0
-            end
-        end)
-        if spawnReach <= 0 then
-            pcall(function()
-                local t = mq.TLO.Target
-                if t() and t.ID() == id then
-                    spawnReach = tonumber(t.MaxRangeTo()) or tonumber(t.MaxMeleeTo()) or 0
-                end
-            end)
-        end
-    end
-    -- For oversized mobs with hitboxes exceeding user distance, position near the outer edge
-    if spawnReach > 18 and spawnReach > userDist then
-        return math.max(userDist, math.floor(spawnReach - 3))
-    end
-    -- Position slightly inside user's max melee distance to avoid edge jitter
+    -- Approach just inside the selected melee distance, even for large mobs.
+    -- The old MaxRangeTo()-3 override could stop a 10-unit pull at ~60.
+    local userDist = maxMeleeDistance(id)
     return math.max(4, math.floor(userDist - 2))
 end
 runtime.meleeDesiredRange = meleeDesiredRange
@@ -20844,7 +21761,7 @@ function runtime.positionBehindTarget(targetId, targetDist)
             end
         end)
         if needStick and not runtime.isCasting() then
-            mq.cmdf('/stick id %d %d behind', targetId, stickDist)
+            runtime.stickCommand('/stick id %d %d behind', targetId, stickDist)
             pursuit.lastBehindStickDist = stickDist
         end
         return true
@@ -20860,7 +21777,7 @@ function runtime.positionBehindTarget(targetId, targetDist)
     else
         if (os.clock() - (pursuit.lastCombatFaceAt or 0)) > 0.4 then
             pursuit.lastCombatFaceAt = os.clock()
-            mq.cmd('/face fast')
+            mq.cmd(faceFastPrefix())
         end
         return true
     end
@@ -20909,14 +21826,14 @@ function runtime.tryOffMeshRecovery(id, targetDist)
         if navLoaded() then
             local navActive = false
             pcall(function() navActive = mq.TLO.Navigation.Active() or false end)
-            if navActive then pcall(function() mq.cmd('/nav stop') end) end
+            if navActive then pcall(function() runtime.traceMoveStop('/nav stop') end) end
         end
     end
 
     local dist = math.max(4, math.floor(targetDist or 14))
     if stickLoaded() then
         if pursuit.lastNavTargetId ~= id or pursuit.lastStickDist ~= dist then
-            mq.cmdf('/stick id %d %d', id, dist)
+            runtime.stickCommand('/stick id %d %d', id, dist)
             pursuit.lastNavTargetId = id
             pursuit.lastStickDist = dist
         end
@@ -20924,7 +21841,7 @@ function runtime.tryOffMeshRecovery(id, targetDist)
     end
 
     local nativeKey = string.format('native_spawn_%d', id)
-    mq.cmd('/face fast')
+    mq.cmd(faceFastPrefix())
     local isMoving = false
     pcall(function() isMoving = mq.TLO.Me.Moving() or false end)
     if not isMoving then
@@ -20958,9 +21875,19 @@ function runtime.moveToward(id, dist, followOnly)
 
     runtime.checkProactiveDoorAndLev()
 
+    -- In combat, use nav while LoS is blocked, then stick once visible.
+    local combatStickOnly = false
+    pcall(function()
+        combatStickOnly = (mq.TLO.Me.Combat() == true)
+            or (mq.TLO.Me.CombatState and mq.TLO.Me.CombatState() == 'COMBAT')
+            or isXTargetId(id)
+    end)
+    local combatNeedsNav = combatStickOnly and not hasLoS(id)
+    if combatStickOnly and not combatNeedsNav and pursuit.detourActive then runtime.clearDetour() end
+
     -- Detour State Machine & Hazard Avoidance
     local me = mq.TLO.Me
-    if me() and ctrl.nav_hazard_avoidance and not followOnly then
+    if me() and ctrl.nav_hazard_avoidance and not followOnly and not combatStickOnly then
         local mx, my, mz = me.X() or 0, me.Y() or 0, me.Z() or 0
         local now = os.clock()
 
@@ -21036,22 +21963,41 @@ function runtime.moveToward(id, dist, followOnly)
             pursuit.stallRecoveryCount = 0
         end
     elseif d < pursuit.bestDist - 2 or isClimbingLadder() then
-        pursuit.bestDist = math.min(pursuit.bestDist, d); pursuit.improvedAt = os.clock()
+        pursuit.bestDist = d; pursuit.improvedAt = os.clock()
         pursuit.navStalls = 0
         pursuit.stallRecoveryCount = 0
+    end
+    -- Compare against a recent distance sample, not the smallest distance
+    -- ever observed. A moving enemy can otherwise cause a false stall even
+    -- while we are closing the gap (e.g. 55.9 to 44.5 units).
+    if pursuit.progressSampleId ~= id then
+        pursuit.progressSampleId = id
+        pursuit.progressSampleDist = d
+        pursuit.progressSampleAt = os.clock()
+    elseif d < (pursuit.progressSampleDist or d) - 1.5 then
+        pursuit.progressSampleDist = d
+        pursuit.progressSampleAt = os.clock()
+        pursuit.improvedAt = os.clock()
+        pursuit.navStalls = 0
+        pursuit.stallRecoveryCount = 0
+    elseif (os.clock() - (pursuit.progressSampleAt or 0)) >= 3 then
+        pursuit.progressSampleDist = d
+        pursuit.progressSampleAt = os.clock()
     end
 
     local losNow = hasLoS(id)
     if losNow then pursuit.lastLoSAt = os.clock() end
     local losOk = losNow or (pursuit.lastLoSAt > 0 and (os.clock() - pursuit.lastLoSAt) < NAV_CONST.LOS_FLICKER_GRACE)
 
-    if d <= effectiveArrivalDist and (losOk or d <= NAV_CONST.LOS_TRUST_RANGE) then
+    local chaseMode = ctrl.mode == 'Assist' and ctrl.submode == 'Chase'
+    local chaseCanStick = losNow and d < 100
+    if d <= effectiveArrivalDist and ((chaseMode and chaseCanStick) or (not chaseMode and (losOk or d <= NAV_CONST.LOS_TRUST_RANGE))) then
         stopMoving()
         if not followOnly then
             if mq.TLO.Target.ID() ~= id then runtime.setTarget(id) end
             if (os.clock() - (pursuit.lastCombatFaceAt or 0)) > 0.4 then
                 pursuit.lastCombatFaceAt = os.clock()
-                mq.cmd('/face fast')
+                mq.cmd(faceFastPrefix())
             end
         end
         pursuit.lastNavTargetId = 0
@@ -21068,12 +22014,17 @@ function runtime.moveToward(id, dist, followOnly)
         stopMoving()
         if (os.clock() - (pursuit.lastCombatFaceAt or 0)) > 0.4 then
             pursuit.lastCombatFaceAt = os.clock()
-            mq.cmd('/face fast')
+            mq.cmd(faceFastPrefix())
         end
         return false
     end
 
-    if (os.clock() - pursuit.improvedAt) > NAV_CONST.PURSUIT_STALL_TIMEOUT or pursuit.navStalls >= 3 then
+    -- Assist Chase has its own short progress-based Stick recovery below.
+    -- Give repeated recovery attempts time before declaring the NPC unreachable.
+    local chaseStickPursuit = ctrl.mode == 'Assist' and ctrl.submode == 'Chase'
+        and ctrl.combat_style == 'Melee' and not followOnly and combatStickOnly and not combatNeedsNav
+    local stallTimeout = chaseStickPursuit and 20 or NAV_CONST.PURSUIT_STALL_TIMEOUT
+    if (os.clock() - pursuit.improvedAt) > stallTimeout or (pursuit.navStalls >= 3 and not chaseStickPursuit) then
         if not followOnly then
             if pursuit.stallRecoveryId ~= id then
                 pursuit.stallRecoveryId = id
@@ -21106,8 +22057,10 @@ function runtime.moveToward(id, dist, followOnly)
         end
     end
 
-    -- Movement Stage 1: MQ2Nav
-    if navLoaded() then
+    -- Chase switches immediately based on current line of sight and distance.
+    local useNav = (chaseMode and (not chaseCanStick or not stickLoaded()))
+        or (not chaseMode and (followOnly or not combatStickOnly or combatNeedsNav))
+    if useNav and navLoaded() then
         local meshOk, meshLoaded = pcall(function() return mq.TLO.Navigation.MeshLoaded() end)
         local ok = false
         pcall(function() ok = mq.TLO.Navigation.PathExists('id ' .. id)() end)
@@ -21118,7 +22071,7 @@ function runtime.moveToward(id, dist, followOnly)
                 if stickLoaded() then
                     local stickActive = false
                     pcall(function() stickActive = (mq.TLO.Stick.Active() or mq.TLO.Stick.Status() == 'ON') or false end)
-                    if stickActive then pcall(function() mq.cmd('/stick off') end) end
+                    if stickActive then pcall(function() runtime.traceMoveStop('/stick off') end) end
                 end
                 if pursuit.lastNavTargetId and string.find(tostring(pursuit.lastNavTargetId), '^native_') then
                     pcall(function() mq.cmd('/keypress forward') end)
@@ -21128,13 +22081,18 @@ function runtime.moveToward(id, dist, followOnly)
                 pursuit.lastNavTargetId = 0
             end
             pursuit.noPathFails = 0
+            if pursuit.approachMode ~= 'nav' then
+                if stickLoaded() then pcall(function() runtime.traceMoveStop('/stick off') end) end
+                pursuit.lastNavTargetId = 0
+                pursuit.approachMode = 'nav'
+            end
             local navActiveNow = mq.TLO.Navigation.Active()
             if pursuit.wasNavActive and not navActiveNow then
                 pursuit.navStalls = pursuit.navStalls + 1
             end
             pursuit.wasNavActive = navActiveNow
             if pursuit.lastNavTargetId ~= id or not navActiveNow then
-                mq.cmdf('/nav id %d distance=%d', id, math.floor(targetDist))
+                mq.cmdf('/nav id %d distance=%d', id, math.floor(chaseMode and not chaseCanStick and math.min(targetDist, 99) or targetDist))
                 pursuit.lastNavTargetId = id
             end
             return false
@@ -21143,24 +22101,100 @@ function runtime.moveToward(id, dist, followOnly)
             -- landed in a hole. Stick toward the spawn so we can step back onto
             -- the mesh; the `if ok` branch remaps /nav as soon as PathExists.
             pursuit.noPathFails = (pursuit.noPathFails or 0) + 1
-            return runtime.tryOffMeshRecovery(id, targetDist)
+            if not chaseMode then return runtime.tryOffMeshRecovery(id, targetDist) end
         end
+    end
+    if chaseMode and not chaseCanStick then
+        if stickLoaded() then pcall(function() runtime.traceMoveStop('/stick off') end) end
+        if pursuit.approachMode == 'stick' then pursuit.lastNavTargetId = 0; pursuit.approachMode = nil end
+        return false
     end
 
     -- Movement Stage 2: MQ2Stick / MoveUtils
-    if stickLoaded() and ctrl.nav_fallback_stick then
-        if pursuit.lastNavTargetId ~= id or pursuit.lastStickDist ~= targetDist then
-            local behindMod = (ctrl.mode == 'Assist' and ctrl.assist_behind ~= false and not runtime.playerHasAggro(id)) and ' behind' or ''
-            mq.cmdf('/stick id %d %d%s', id, targetDist, behindMod)
+    if stickLoaded() and (chaseMode or combatStickOnly or ctrl.nav_fallback_stick) then
+        if pursuit.approachMode ~= 'stick' then
+            pursuit.lastNavTargetId = 0
+            pursuit.approachMode = 'stick'
+        end
+        if combatStickOnly or chaseMode then
+            local navActive = false
+            pcall(function() navActive = mq.TLO.Navigation.Active() or false end)
+            if navActive then pcall(function() runtime.traceMoveStop('/nav stop') end) end
+        end
+        -- A remembered /stick command does not mean MoveUtils is still moving.
+        -- Restart a dropped stick, even when target and distance have not changed.
+        local stickActive = false
+        pcall(function()
+            local active = mq.TLO.Stick.Active()
+            local status = tostring(mq.TLO.Stick.Status() or ''):upper()
+            stickActive = (active == true or status == 'ON' or status == 'ACTIVE')
+        end)
+        local now = os.clock()
+        local assistChaseMelee = ctrl.mode == 'Assist' and ctrl.submode == 'Chase'
+            and ctrl.combat_style == 'Melee' and not followOnly
+        local retry
+        if assistChaseMelee then
+            -- Track progress against the most recent meaningful distance sample.
+            -- Do not rely on Stick.Active(), which can report inactive even while
+            -- a manually issued /stick is still advancing the character.
+            if pursuit.chaseStickTargetId ~= id then
+                pursuit.chaseStickTargetId = id
+                pursuit.chaseStickProgressDist = d
+                pursuit.chaseStickProgressAt = now
+                pursuit.chaseStickRecoveryCount = 0
+            elseif d < (pursuit.chaseStickProgressDist or d) - 0.75 then
+                pursuit.chaseStickProgressDist = d
+                pursuit.chaseStickProgressAt = now
+                pursuit.chaseStickRecoveryCount = 0
+                pursuit.chaseNavFallbackUntil = 0
+            end
+            retry = pursuit.lastNavTargetId == id and pursuit.lastStickDist == targetDist
+                and (now - (pursuit.chaseStickProgressAt or now)) >= 2.0
+                and (now - (pursuit.lastStickCommandAt or 0)) >= 2.0
+            if retry then
+                pursuit.chaseStickProgressDist = d
+                pursuit.chaseStickProgressAt = now
+                pursuit.chaseStickRecoveryCount = (pursuit.chaseStickRecoveryCount or 0) + 1
+            end
+        else
+            retry = not stickActive and (now - (pursuit.lastStickCommandAt or 0)) >= 1.5
+        end
+        if pursuit.lastNavTargetId ~= id or pursuit.lastStickDist ~= targetDist or retry then
+            -- Assist Chase melee: use the same simple syntax that works when
+            -- issued manually. The combat target is already selected by the
+            -- Assist engine; the id/behind variant can fail to initiate movement
+            -- on some MoveUtils builds.
+            if ctrl.mode == 'Assist' and ctrl.submode == 'Chase'
+                and ctrl.combat_style == 'Melee' and not followOnly then
+                local selectedId = tonumber(mq.TLO.Target.ID()) or 0
+                if selectedId ~= id then
+                    runtime.setTarget(id)
+                    selectedId = tonumber(mq.TLO.Target.ID()) or 0
+                end
+                if selectedId == id then
+                    runtime.stickCommand('/stick %d', targetDist)
+                else
+                    -- Never stick to an unrelated selected target.
+                    return false
+                end
+            else
+                local behindMod = (not followOnly and ctrl.mode == 'Assist' and ctrl.assist_behind ~= false and not runtime.playerHasAggro(id)) and ' behind' or ''
+                runtime.stickCommand('/stick id %d %d%s', id, targetDist, behindMod)
+            end
             pursuit.lastNavTargetId = id
             pursuit.lastStickDist = targetDist
+            pursuit.lastStickCommandAt = now
+            if retry and not assistChaseMelee and (now - (pursuit.lastStickRetryLogAt or 0)) >= 8 then
+                print(string.format('\ay[Triune]\ax Reissuing inactive /stick for target #%d at %.1f units.', id, d))
+                pursuit.lastStickRetryLogAt = now
+            end
         end
         return false
     end
 
     -- Movement Stage 3: Native EQ movement keys & /face
     local nativeKey = string.format('native_spawn_%d', id)
-    mq.cmd('/face fast')
+    mq.cmd(faceFastPrefix())
     local isMoving = false
     pcall(function() isMoving = mq.TLO.Me.Moving() or false end)
     if not isMoving then
@@ -21175,64 +22209,48 @@ end
 -- ============================================================================
 
 local function repositionCloser()
-    -- Range errors can occur before MQ reports combat; ctrl.running is the
-    -- authority for whether Triune should take over movement.
-    -- Manual mode with Stick off: the player owns movement.
+    -- Assist Backline holds position. Range-error events must not initiate
+    -- pursuit or fall back to melee distance.
+    if ctrl.mode == 'Assist' and (ctrl.submode == 'Backline' or ctrl.submode == 'Healer') then return end
+    -- A range error should start one continuous approach to the actual combat
+    -- distance, rather than moving forward in short pulses on each message.
     if ctrl.mode == 'Manual' and ctrl.manual_stick == false then return end
     local tgt = mq.TLO.Target
     if not (tgt() and tgt.Type() == 'NPC' and not tgt.Dead()) then return end
-    local tid = tgt.ID()
     if not ctrl.running then return end
-    if isMoveActive() then
-        if pursuit.lastNavTargetId == tid or
-            tostring(pursuit.lastNavTargetId) == ('native_spawn_' .. tostring(tid)) then
-            return
-        end
-        stopMoving()
-    end
-    if (os.clock() - pursuit.lastTooFarRepositionAt) < 1.0 then return end
-    pursuit.lastTooFarRepositionAt = os.clock()
+    local tid = tgt.ID()
+    local now = os.clock()
+    if (now - (pursuit.lastTooFarRepositionAt or 0)) < 1.0 then return end
+    pursuit.lastTooFarRepositionAt = now
 
     local currentDist = distToId(tid)
-    -- When EQ reports "too far away", ensure we close in tighter than current distance
-    local targetDist = desiredRange(tid)
-    if (ctrl and ctrl.combat_style) ~= 'Melee' then
-        targetDist = math.max(5, math.min(targetDist, math.floor(currentDist - 15)))
-    else
-        targetDist = math.max(5, math.min(targetDist, math.floor(currentDist - 8)))
+    local targetDist = math.max(1, math.floor(desiredRange(tid)))
+    -- When the server reports an attack out of range despite our configured
+    -- ranged distance, close to melee distance in one navigation command.
+    -- Otherwise the next range error merely causes another tiny step.
+    if currentDist <= targetDist + 2 then
+        targetDist = math.max(1, math.floor(meleeDesiredRange(tid)))
     end
+    if currentDist <= targetDist then return end
 
     print(string.format(
-        '\ay[Triune]\ax Target too far away (dist %.1f) -- repositioning closer (%d units) on target #%d.', currentDist,
-        targetDist, tid))
+        '\ay[Triune]\ax Target too far away (dist %.1f) -- closing to %d on target #%d.',
+        currentDist, targetDist, tid))
 
-    -- Reset navigation target cache so moveToward/reposition issues a fresh movement command
+    -- Replace any old range-limited movement with a full approach.
+    stopMoving()
     pursuit.lastNavTargetId = 0
     pursuit.lastStickDist = 0
     if runtime.clearDetour then runtime.clearDetour() end
+    mq.cmd(faceFastPrefix())
 
-    mq.cmd('/face fast')
-
-    if navLoaded() then
-        local hasPath = false
-        pcall(function() hasPath = mq.TLO.Navigation.PathExists('id ' .. tid)() end)
-        if hasPath then
-            mq.cmdf('/nav id %d distance=%d', tid, targetDist)
-            return
-        end
-    end
-
-    if stickLoaded() then
-        local behindMod = (ctrl.mode == 'Assist' and ctrl.assist_behind ~= false and not runtime.playerHasAggro(tid)) and ' behind' or ''
-        mq.cmdf('/stick id %d %d%s', tid, targetDist, behindMod)
-    else
-        mq.cmd('/keypress forward hold')
-        mq.delay(200)
-        mq.cmd('/keypress forward')
-    end
+    -- Use nav around obstacles; switch to stick as soon as LoS returns.
+    runtime.moveToward(tid, targetDist)
 end
 
 local function handleCantHitFromHere()
+    -- Backline must not move in response to LoS/attack failure events.
+    if ctrl.mode == 'Assist' and (ctrl.submode == 'Backline' or ctrl.submode == 'Healer') then return end
     -- Manual mode with Stick off: the player owns movement (and their target).
     if ctrl.mode == 'Manual' and ctrl.manual_stick == false then return end
     local tgt = mq.TLO.Target
@@ -21280,7 +22298,7 @@ local function handleCantHitFromHere()
     pursuit.lastStickDist = 0
     if runtime.clearDetour then runtime.clearDetour() end
 
-    mq.cmd('/face fast')
+    mq.cmd(faceFastPrefix())
 
     -- If we have repeated failures in quick succession (e.g. wedged on doorway frame or wall corner),
     -- execute a brief backup + strafe jump to break geometric collision snags.
@@ -21292,7 +22310,7 @@ local function handleCantHitFromHere()
         mq.delay(200)
         mq.cmd('/keypress strafe_left')
         mq.cmd('/keypress jump')
-        mq.cmd('/face fast')
+        mq.cmd(faceFastPrefix())
     end
 
     local targetDist = desiredRange(tid)
@@ -21302,23 +22320,7 @@ local function handleCantHitFromHere()
         targetDist = math.max(5, math.min(targetDist, math.floor(curDist - 8)))
     end
 
-    if navLoaded() then
-        local hasPath = false
-        pcall(function() hasPath = mq.TLO.Navigation.PathExists('id ' .. tid)() end)
-        if hasPath then
-            mq.cmdf('/nav id %d distance=%d', tid, targetDist)
-            return
-        end
-    end
-
-    if stickLoaded() then
-        local behindMod = (ctrl.mode == 'Assist' and ctrl.assist_behind ~= false and not runtime.playerHasAggro(tid)) and ' behind' or ''
-        mq.cmdf('/stick id %d %d%s', tid, targetDist, behindMod)
-    else
-        mq.cmd('/keypress forward hold')
-        mq.delay(250)
-        mq.cmd('/keypress forward')
-    end
+    runtime.moveToward(tid, targetDist)
 end
 
 -- All anchored to the start of the system message: unanchored '#*#too far
@@ -21392,6 +22394,12 @@ function runtime.engageRangedAttack(tid)
             mq.cmd('/say #attackmode ranged')
             return false
         end
+    end
+    -- Backline cannot risk melee swings if the server never confirmed bow mode.
+    -- Other modes retain the existing fallback for servers without the echo.
+    if ctrl.mode == 'Assist' and (ctrl.submode == 'Backline' or ctrl.submode == 'Healer') and runtime.serverAttackModeAssumed then
+        if mq.TLO.Me.Combat() then mq.cmd('/attack off') end
+        return false
     end
     runtime.ensureRangedAutoAttack(tid)
     return true
@@ -21474,6 +22482,9 @@ end
 -- flips serverAttackMode once the /say actually went out, so the retry is
 -- natural. Returns true once auto-attack is (or already was) on in melee mode.
 function runtime.meleeAttackOn()
+    -- Assist Backline must never initiate melee auto-attack, regardless of
+    -- the selected combat style or the caller.
+    if ctrl and ctrl.mode == 'Assist' and (ctrl.submode == 'Backline' or ctrl.submode == 'Healer') then return false end
     if runtime.serverAttackMode == 'Ranged' then
         runtime.revertAttackModeToMelee()
         return false
@@ -21743,7 +22754,7 @@ function runtime.moveTowardLoc(x, y, z, dist)
     end
 
     local nativeKey = 'native_' .. locKey
-    mq.cmdf('/face fast loc %.2f,%.2f', y, x)
+    mq.cmdf(faceFastPrefix() .. ' loc %.2f,%.2f', y, x)
     local isMoving = false
     pcall(function() isMoving = mq.TLO.Me.Moving() or false end)
     if not isMoving then
@@ -21840,6 +22851,24 @@ function runtime.wpAutoTargetAllowed(id)
     return defending
 end
 
+-- Start the waypoint delay only after post-combat pet and buff recasting.
+-- Keep the delay pending while combat is settling or the post-combat pass runs.
+function runtime.wpQueueClearWait()
+    runtime.wpClearWaitUntil = nil
+    runtime.wpClearWaitPending = true
+end
+
+function runtime.wpClearWaitActive()
+    if runtime.wpClearWaitPending then
+        if runtime.postCombatBuff or runtime.buffWasInCombat or runtime.buffCombatEndedAt then
+            return true
+        end
+        runtime.wpClearWaitPending = nil
+        runtime.wpClearWaitUntil = os.clock() + math.max(0, math.min(30, tonumber(ctrl.waypoint_clear_wait) or 0))
+    end
+    return os.clock() < (runtime.wpClearWaitUntil or 0)
+end
+
 function runtime.wpAdvance()
     local wps = ctrl.waypoints
     if #wps <= 1 then
@@ -21860,9 +22889,11 @@ function runtime.wpAdvance()
     stopMoving()
     ctrl.current_waypoint_idx, ctrl.waypoint_direction = idx, dir
     runtime.wpReset(true)
+    runtime.wpQueueClearWait()
 end
 
 function runtime.wpAnchorTick(scanComplete)
+    if runtime.wpClearWaitActive() then return true end
     local st = runtime.wpState()
     if not st then return false end
     local wp = st.node
@@ -21893,6 +22924,7 @@ function runtime.wpAnchorTick(scanComplete)
 end
 
 function runtime.wpTick()
+    if runtime.wpClearWaitActive() then return true end
     local wps = ctrl.waypoints
     if not wps or #wps == 0 then return false end
     if not ctrl.current_waypoint_idx or ctrl.current_waypoint_idx < 1 or ctrl.current_waypoint_idx > #wps then
@@ -21937,7 +22969,11 @@ function runtime.wpTick()
             print(string.format('\ay[Triune]\ax Reached %s (#%d) -- patrolling to %s (#%d) [%s]',
                 wp.name or ('WP ' .. prevIdx), prevIdx, nextWp.name or ('WP ' .. ctrl.current_waypoint_idx),
                 ctrl.current_waypoint_idx, (ctrl.waypoint_direction or 1) == 1 and 'Forward' or 'Reverse'))
-            runtime.moveTowardLoc(nextWp.x, nextWp.y, nextWp.z, radius)
+            stopMoving()
+            runtime.wpQueueClearWait()
+            if not runtime.wpClearWaitActive() then
+                runtime.moveTowardLoc(nextWp.x, nextWp.y, nextWp.z, radius)
+            end
         end
     else
         runtime.moveTowardLoc(wp.x, wp.y, wp.z, radius)
@@ -21999,12 +23035,12 @@ function runtime.performUnstuck()
     if navLoaded() then
         local navActive = false
         pcall(function() navActive = mq.TLO.Navigation.Active() or false end)
-        if navActive then mq.cmd('/nav stop') end
+        if navActive then runtime.traceMoveStop('/nav stop') end
     end
     if stickLoaded() then
         local stickActive = false
         pcall(function() stickActive = (mq.TLO.Stick.Active() or mq.TLO.Stick.Status() == 'ON') or false end)
-        if stickActive then mq.cmd('/stick off') end
+        if stickActive then runtime.traceMoveStop('/stick off') end
     end
     pcall(function()
         if mq.TLO.MoveTo and mq.TLO.MoveTo.Moving and mq.TLO.MoveTo.Moving() then
@@ -22021,18 +23057,23 @@ function runtime.performUnstuck()
     if stuckState.attempts == 1 then
         -- Step 1: back up and jump
         print('\ay[Triune]\ax stuck (Attempt 1) -- backing up.' .. tgtNote)
+        mq.cmd('/keypress u')
         mq.cmd('/keypress back hold')
         mq.cmd('/timed 12 /keypress back')
         mq.cmd('/timed 12 /keypress jump')
+        mq.cmd('/keypress u')
+		
         stuckState.maneuverUntil = now + 1.4
     elseif stuckState.attempts == 2 then
         -- Step 2: back up briefly then step left
         print('\ay[Triune]\ax stuck (Attempt 2) -- stepping left.' .. tgtNote)
+        mq.cmd('/keypress u')
         mq.cmd('/keypress back hold')
         mq.cmd('/timed 4 /keypress back')
         mq.cmd('/timed 4 /keypress strafe_left hold')
         mq.cmd('/timed 14 /keypress strafe_left')
         mq.cmd('/timed 14 /keypress jump')
+        mq.cmd('/keypress u')
         stuckState.maneuverUntil = now + 1.6
     elseif stuckState.attempts == 3 then
         -- Step 3: back up briefly then step right past initial position
@@ -22407,7 +23448,7 @@ function isoH.driveToLoc(r)
         pursuit.lastNavLoc = 'meshiso_loc'
         return
     end
-    mq.cmdf('/face fast loc %.2f,%.2f', r.y, r.x)
+    mq.cmdf(faceFastPrefix() .. ' loc %.2f,%.2f', r.y, r.x)
     local isMoving = false
     pcall(function() isMoving = mq.TLO.Me.Moving() or false end)
     if not isMoving then mq.cmd('/keypress forward hold') end
@@ -22418,11 +23459,11 @@ function isoH.driveToId(id)
     if stickLoaded() then
         local active = false
         pcall(function() active = (mq.TLO.Stick.Active() or mq.TLO.Stick.Status() == 'ON') or false end)
-        if not active then mq.cmdf('/stick id %d 8', id) end
+        if not active then runtime.stickCommand('/stick id %d 8', id) end
         pursuit.lastNavTargetId = id
         return
     end
-    mq.cmdf('/face fast id %d', id)
+    mq.cmdf(faceFastPrefix() .. ' id %d', id)
     local isMoving = false
     pcall(function() isMoving = mq.TLO.Me.Moving() or false end)
     if not isMoving then mq.cmd('/keypress forward hold') end
@@ -22519,8 +23560,8 @@ function isoH.advance(iso, now)
         if m then
             isoH.legStart(iso, now)
             local face = iso.refs[1]
-            if face then mq.cmdf('/face fast loc %.2f,%.2f', face.y, face.x)
-            elseif iso.noPathId > 0 then mq.cmdf('/face fast id %d', iso.noPathId) end
+            if face then mq.cmdf(faceFastPrefix() .. ' loc %.2f,%.2f', face.y, face.x)
+            elseif iso.noPathId > 0 then mq.cmdf(faceFastPrefix() .. ' id %d', iso.noPathId) end
             print(string.format('\ay[Triune]\ax Mesh isolation: %s (maneuver %d/%d).', m.name, iso.maneuverIdx, #isoH.MANEUVERS))
             m.run()
             iso.maneuverUntil = now + m.secs
@@ -22625,7 +23666,7 @@ function runtime.checkMeshIsolation()
 end
 
 function runtime.checkCombatStall()
-    if (ctrl.mode == 'Assist' and ctrl.submode == 'Backline')
+    if (ctrl.mode == 'Assist' and (ctrl.submode == 'Backline' or ctrl.submode == 'Healer'))
         or (ctrl.mode == 'Puller' and ctrl.submode == 'Camp' and runtime.pullState ~= 'FIGHTING') then
         return
     end
@@ -22692,7 +23733,7 @@ runtime.handleCannotSeeTarget = function()
     -- for any combat style. Off by default -- see below for why melee still
     -- needs the real maneuver in most cases.
     if ctrl.los_face_only then
-        mq.cmd('/face fast')
+        mq.cmd(faceFastPrefix())
         return
     end
 
@@ -22714,7 +23755,7 @@ runtime.handleCannotSeeTarget = function()
 
     if not isMelee then
         -- In Ranged / caster mode or far away, re-align view vector
-        mq.cmd('/face fast')
+        mq.cmd(faceFastPrefix())
         return
     end
 
@@ -22746,21 +23787,21 @@ runtime.handleCannotSeeTarget = function()
         print(string.format('\ay[Triune]\ax "Cannot see target" in melee (Attempt 1) -- stepping back (dist=%.1f).', d))
         mq.cmd('/keypress back hold')
         mq.cmd('/timed 3 /keypress back')
-        mq.cmd('/timed 3 /face fast')
+        mq.cmd('/timed 3 ' .. faceFastPrefix())
     elseif stuckState.cannotSeeAttempts == 2 then
         print(string.format('\ay[Triune]\ax "Cannot see target" in melee (Attempt 2) -- backing up & strafing left (dist=%.1f).', d))
         mq.cmd('/keypress back hold')
         mq.cmd('/timed 3 /keypress back')
         mq.cmd('/timed 3 /keypress strafe_left hold')
         mq.cmd('/timed 5 /keypress strafe_left')
-        mq.cmd('/timed 5 /face fast')
+        mq.cmd('/timed 5 ' .. faceFastPrefix())
     elseif stuckState.cannotSeeAttempts == 3 then
         print(string.format('\ay[Triune]\ax "Cannot see target" in melee (Attempt 3) -- backing up & strafing right (dist=%.1f).', d))
         mq.cmd('/keypress back hold')
         mq.cmd('/timed 3 /keypress back')
         mq.cmd('/timed 3 /keypress strafe_right hold')
         mq.cmd('/timed 5 /keypress strafe_right')
-        mq.cmd('/timed 5 /face fast')
+        mq.cmd('/timed 5 ' .. faceFastPrefix())
     else
         -- Attempt 4+: Obstacle or wall blocking sight line
         if runtime.tryOpenNearbyDoor(true) then
@@ -22792,6 +23833,23 @@ end
 
 function runtime.chaseMA()
     if not ctrl.chase then return end
+    -- Do not let MA-follow navigation cancel active melee pursuit.
+    -- This guard also protects callers outside the Assist combat branch.
+    if ctrl.running and ctrl.mode == 'Assist' and ctrl.submode == 'Chase'
+        and ctrl.combat_style == 'Melee' then
+        local targetId = 0
+        pcall(function()
+            local t = mq.TLO.Target
+            if t() and not t.Dead() and (t.Type() == 'NPC' or t.Type() == 'Pet') then
+                targetId = tonumber(t.ID()) or 0
+            end
+        end)
+        if targetId > 0 and isXTargetId(targetId)
+            and isHostileTarget(targetId) and not isSpawnPetOrPlayer(targetId)
+            and distToId(targetId) <= (ctrl.xtar_nav_dist or 150) then
+            return
+        end
+    end
     local id = runtime.maPcId()
     if not id then return end
     runtime.moveToward(id, ctrl.chase_dist or 15, true) -- follow position only; id here is the MA player, not a combat target
@@ -22799,7 +23857,7 @@ function runtime.chaseMA()
     -- above) while following along, so the character isn't left facing the
     -- MA player instead of the actual target it's supposed to be watching.
     local t = mq.TLO.Target
-    if t() and t.Type() == 'NPC' then mq.cmd('/face fast') end
+    if t() and t.Type() == 'NPC' then mq.cmd(faceFastPrefix()) end
 end
 
 -- Assist/Tank's idle behavior (nothing to assist right now): if a camp spot
@@ -23289,6 +24347,130 @@ function runtime.checkPullHpRest()
     return false
 end
 
+-- Box Network coordination: Assist buff recasts block new Puller acquisitions.
+-- Use MQ monotonic milliseconds: os.clock() measures CPU time on some Lua builds.
+runtime.buffPullHold = { requests = {}, active = false, untilAt = 0, lastSent = 0, api = nil, unsubscribe = nil }
+local function buffWaitNow()
+    return (mq.gettime and mq.gettime() or math.floor(os.clock() * 1000)) / 1000
+end
+function runtime.buffPullHoldNote()
+    if ctrl.mode ~= 'Assist' or not ctrl.running or ctrl.request_puller_pause_rebuffs == false then return end
+    local st = runtime.buffPullHold
+    -- Manual refresh owns a single continuous hold; do not announce each cast.
+    if runtime.manualRebuff and runtime.manualRebuff.hold then return end
+    st.untilAt = math.max(st.untilAt, buffWaitNow() + 5)
+    -- Send immediately before casting/memorizing, not on a later main-loop tick.
+    local api = runtime.boxnetApi and runtime.boxnetApi()
+    if api and api.broadcast and api.broadcast('triune:buffwait', { wait = true }) then
+        if not st.active then print('\ay[Triune]\ax BoxNet: requesting pull wait for buff recast.') end
+        st.active, st.lastSent = true, buffWaitNow()
+    end
+end
+-- Finish the approach to the actual BoxNet Puller before starting a rebuff.
+function runtime.rebuffApproachReady()
+    if ctrl.mode ~= 'Assist' or not ctrl.running or ctrl.request_puller_pause_rebuffs == false then return true end
+    if isCombat() or runtime.hasDowntimeAggroThreat() then return false end
+    local nearest, distance
+    for _, peer in ipairs(runtime.boxPeersInZone()) do
+        if peer.id > 0 and peer.hb and peer.hb.mode == 'Puller' and peer.hb.running then
+            local d = tonumber(mq.TLO.Spawn(peer.id).Distance3D())
+            if d and (not distance or d < distance) then nearest, distance = peer.id, d end
+        end
+    end
+    if not nearest then runtime.rebuffApproach = nil; return true end
+    local range = tonumber(ctrl.chase_dist) or 15
+    if distance <= range then
+        if runtime.rebuffApproach then stopMoving() end
+        runtime.rebuffApproach = nil
+        return not mq.TLO.Me.Moving() and not isMoveActive()
+    end
+    local st = runtime.rebuffApproach
+    if not st or st.id ~= nearest then
+        st = { id = nearest, started = buffWaitNow() }
+        runtime.rebuffApproach = st
+    end
+    runtime.buffPullHold.untilAt = buffWaitNow() + 5
+    runtime.moveToward(nearest, range, true)
+    return false
+end
+function runtime.rebuffApproachTick()
+    local st = runtime.rebuffApproach
+    if not st then return false end
+    if not ctrl.running or ctrl.mode ~= 'Assist' or ctrl.request_puller_pause_rebuffs == false or isCombat() or runtime.hasDowntimeAggroThreat() then
+        runtime.rebuffApproach = nil
+        stopMoving()
+        return false
+    end
+    if buffWaitNow() - st.started > 60 then
+        runtime.rebuffApproach = nil
+        stopMoving()
+        runtime.rebuffApproachRetryAt = buffWaitNow() + 15
+        runtime.buffPullHold.untilAt = 0
+        if runtime.manualRebuff then runtime.finishManualRebuff() end
+        print('[Triune] Rebuff approach timed out; will retry later.')
+        return false
+    end
+    return not runtime.rebuffApproachReady()
+end
+function runtime.prepareRebuffApproach()
+    if runtime.rebuffApproachRetryAt and buffWaitNow() < runtime.rebuffApproachRetryAt then return false end
+    runtime.buffPullHoldNote()
+    return runtime.rebuffApproachReady()
+end
+function runtime.buffPullHoldTick()
+    local st = runtime.buffPullHold
+    local api = runtime.boxnetApi and runtime.boxnetApi()
+    if api ~= st.api then
+        if st.unsubscribe then pcall(st.unsubscribe) end
+        st.unsubscribe, st.api = nil, api
+        if api and api.subscribe then
+            st.unsubscribe = api.subscribe('triune:buffwait', function(data, sender)
+                if ctrl.mode ~= 'Puller' or not ctrl.running then return end
+                local name = sender and sender.character
+                if type(name) ~= 'string' or name == '' or type(data) ~= 'table' then return end
+                local peer = api.peerFresh and api.peerFresh(name, 5)
+                if not peer or not peer.hb or peer.hb.mode ~= 'Assist' or not peer.hb.running then return end
+                local key = name:lower()
+                if data.wait == true then
+                    if not st.requests[key] then print(string.format('\ay[Triune]\ax Puller waiting for %s (%s).', name, tostring(data.reason or 'rebuff'))) end
+                    st.requests[key] = buffWaitNow() + 10
+                elseif data.wait == false then
+                    if st.requests[key] then print(string.format('\ag[Triune]\ax %s finished recovery/rebuff; releasing pull wait.', name)) end
+                    st.requests[key] = nil
+                end
+            end)
+        end
+    end
+    local now = buffWaitNow()
+    -- Med Break requests are independent of the rebuff-pause checkbox.
+    -- Keep the request active until the Assist's recovery ends or is cancelled.
+    local medHold = ctrl.running and ctrl.mode == 'Assist' and runtime.medBreakActive == true
+    local buffHold = ctrl.running and ctrl.mode == 'Assist' and ctrl.request_puller_pause_rebuffs ~= false and
+        ((runtime.manualRebuff ~= nil and runtime.manualRebuff.hold == true) or
+         (runtime.pendingDowntimeReady ~= nil and not (runtime.pendingDowntimeReady.entry and runtime.pendingDowntimeReady.entry.cls == 'Brd')) or
+         (runtime.isSwitchingSpells == true and runtime.switchingSpellName ~= nil and not runtime.switchingBardSong) or now < st.untilAt)
+    local active = medHold or buffHold
+    if active ~= st.active or (active and now - st.lastSent >= 2) then
+        if api and api.broadcast and api.broadcast('triune:buffwait', { wait = active, reason = medHold and 'med break' or 'rebuff' }) then
+            if active and not st.active and medHold then
+                print('\ay[Triune]\ax BoxNet: requesting Puller pause for Med Break.')
+            elseif st.active and not active then
+                print('\ag[Triune]\ax BoxNet: recovery/rebuff finished; releasing Puller wait.')
+            end
+            st.active, st.lastSent = active, now
+        end
+    end
+    for name, expiry in pairs(st.requests) do
+        if expiry <= now or not api or not api.peerFresh or not api.peerFresh(name, 5) then
+            st.requests[name] = nil
+        end
+    end
+end
+function runtime.buffPullHoldRequested()
+    for _ in pairs(runtime.buffPullHold.requests) do return true end
+    return false
+end
+
 -- Puller: IDLE (find a mob) -> TO_MOB (close in, tag it) -> TO_CAMP (drag it home)
 -- -> FIGHTING (normal combat loop takes over via the target already being set).
 function runtime.pullerTick()
@@ -23343,6 +24525,9 @@ function runtime.pullerTick()
             return
         end
 
+        -- Allow current threats above to be handled, but do not start another pull while an Assist box buffs.
+        if runtime.buffPullHoldRequested() then return end
+
         if runtime.checkPullHpRest() then return end
 
         -- Let plugins (e.g. Auto AA purchases) use the gap between pulls
@@ -23373,6 +24558,17 @@ function runtime.pullerTick()
         elseif hasWps and (ctrl.use_waypoints ~= false) then
             runtime.wpTick()
         end
+        return
+    end
+
+    -- A WAIT received after selecting a pull must also cancel the outbound
+    -- approach. Keep combat/aggro handling active while waiting.
+    if runtime.pullState == 'TO_MOB' and runtime.buffPullHoldRequested()
+        and not mq.TLO.Me.Combat() and not (runtime.anyXtarAlive and runtime.anyXtarAlive(true)) then
+        stopMoving()
+        runtime.pullState = 'IDLE'
+        runtime.pullTargetId = 0
+        clearTarget()
         return
     end
 
@@ -23486,7 +24682,7 @@ function runtime.pullerTick()
                         tagged = true
                     end
                 elseif tagStyle == 'Ranged' then
-                    mq.cmd('/face fast')
+                    mq.cmd(faceFastPrefix())
                     if isXTargetId(tid) or runtime.playerHasAggro(tid) then
                         tagged = true
                         runtime.finishRangedPullTag()
@@ -23494,7 +24690,7 @@ function runtime.pullerTick()
                         runtime.pullTagRangedAttack(tid)
                     end
                 elseif tagStyle == 'Pet' then
-                    mq.cmd('/face fast')
+                    mq.cmd(faceFastPrefix())
                     local petId = mq.TLO.Me.Pet.ID() or 0
                     petState.petHoldActive = false
                     if petId > 0 and isSpawnAlive(petId) then
@@ -23509,7 +24705,7 @@ function runtime.pullerTick()
                         tagged = true
                     end
                 elseif tagStyle == 'Spell' then
-                    mq.cmd('/face fast')
+                    mq.cmd(faceFastPrefix())
                     if isXTargetId(tid) or runtime.playerHasAggro(tid) then
                         tagged = true
                     else
@@ -23624,7 +24820,7 @@ function runtime.playerIsEngagingTarget(tid)
 end
 
 function runtime.checkAggroSwitch()
-    if isCastingOrStarting() or getActiveTargetRequiredCastingId() then return false end
+    if isCastingOrStarting() or (getActiveTargetRequiredCastingId() or 0) > 0 then return false end
     if runtime.forcedTargetId() then return false end
     if (os.clock() - (runtime.lastAggroSwitchAt or 0)) < 2.0 then return false end
     local cur = mq.TLO.Target
@@ -23677,7 +24873,7 @@ function runtime.checkAggroSwitch()
             stopMoving()
             pursuit.id = 0
             pursuit.lastNavTargetId = 0
-            mq.cmd('/face fast')
+            mq.cmd(faceFastPrefix())
             print('\ay[Triune]\ax aggro switch -> ' .. tostring(mq.TLO.Target.CleanName()))
             return true
         end
@@ -23686,9 +24882,12 @@ function runtime.checkAggroSwitch()
 end
 
 runtime.fullStop = function()
+    if not ctrl.running and runtime.finishManualRebuff then runtime.finishManualRebuff() end
+    -- Pausing during combat leaves autoattack, autofire and pets engaged.
+    local pausedInCombat = not ctrl.running and (mq.TLO.Me.Combat() or mq.TLO.Me.AutoFire())
     stopMoving()
-    if not ctrl.running and mq.TLO.Me.Combat() then mq.cmd('/attack off') end
-    if not ctrl.running and mq.TLO.Me.AutoFire() then mq.cmd('/autofire off') end
+    if not pausedInCombat and not ctrl.running and mq.TLO.Me.Combat() then mq.cmd('/attack off') end
+    if not pausedInCombat and not ctrl.running and mq.TLO.Me.AutoFire() then mq.cmd('/autofire off') end
     -- Deliberately NOT reverting server attackmode to melee here: pausing
     -- or stopping the script should preserve whatever attack mode
     -- (melee/ranged) was active, not force it back. revertAttackModeToMelee()
@@ -23700,10 +24899,12 @@ runtime.fullStop = function()
         mq.cmd('/stopsong')
         mq.cmd('/stopcast')
     end
-    if ctrl.mode == 'Manual' or not ctrl.running then
-        setManualHunterPetHold(true, true)
-    else
-        setManualHunterPetHold(false)
+    if not pausedInCombat then
+        if ctrl.mode == 'Manual' or not ctrl.running then
+            setManualHunterPetHold(true, true)
+        else
+            setManualHunterPetHold(false)
+        end
     end
     pursuit.id = 0
     pursuit.lastNavTargetId = 0
@@ -23736,6 +24937,7 @@ runtime.fullStop = function()
 end
 
 runtime.onZoned = function()
+    runtime.pullerIdleEmail = nil
     runtime.wpReset(false)
     runtime.groupCureProbe = nil
     runtime.groupCureObserved = nil
@@ -23745,6 +24947,7 @@ runtime.onZoned = function()
     runtime.lastZonedAt = now
     if ctrl.pause_on_zone ~= false and ctrl.running then
         ctrl.running = false
+        if ctrl.bc_announcements_enabled ~= false then mq.cmd('/bc Triune paused (zoning)') end
         if runtime.fullStop then runtime.fullStop() end
         print('\ay[Triune]\ax zoned -- pausing autocombat.')
     elseif ctrl.running then
@@ -23785,6 +24988,7 @@ runtime.onZoned = function()
     petState.manualHunterHold = nil
     petState.lastObservedId = 0
     petState.lastCmdTargetId = 0
+    petState.lastAssistPetTargetId = nil
     petState.lastCmdAt = 0
     petState.holdIssuedForId = 0
     runtime.xtForceId = 0
@@ -23878,7 +25082,7 @@ function runtime.tickPendingBardSong()
     local nowB = os.clock()
     local done = false
     if pend.beneficial then
-        if buffActive(pend.id, pend.spell) or not isCasting() or nowB >= pend.deadline then done = true end
+        if buffActive(pend.id, pend.spell) or (nowB - pend.since >= 0.5 and not isCasting()) or nowB >= pend.deadline then done = true end
     else
         if nowB >= pend.deadline then done = true end
     end
@@ -23998,14 +25202,14 @@ function runtime.processDowntimeBuffing()
         if not candidate and loadout.gems then
             for i = 1, #loadout.gems do
                 local g = loadout.gems[i]
-                if g and g.spell and g.spell ~= '' and (g.when == 'missing buff' or g.when == 'always') then
+                if g and g.spell and g.spell ~= '' and (g.when == 'missing buff' or g.when == 'always' or (g.trigger_join == 'Or' and (g.when2 == 'missing buff' or g.when2 == 'always'))) then
                     local pctVal = tonumber(g.pct) or 100
                     if pctVal > 0 and (not g.burn_only or ctrl.burn) then
                         local targetGemSlot = tonumber(g.gem) or math.min(i, 12)
                         local targetId = runtime.resolveTargetId(g.target, g.cls, g.when, g.spell, pctVal, g)
                         if targetId and targetId > 0 and runtime.conditionMet(g.when, pctVal, g.spell, targetId, g.cls, g.target, g) then
                             local lockedOut = castTracker and castTracker.isLockedOut(g.spell, targetId, g.kind)
-                            local hasReagents = hasSpellReagents(g.spell)
+                            local hasReagents = hasSpellReagents(g.spell, g.cls)
                             local lastSwapped = runtime.lastDowntimeSwapAt[g.spell] or 0
                             if not lockedOut and hasReagents and (now - lastSwapped) >= 15.0 then
                                 candidate = g
@@ -24025,7 +25229,9 @@ function runtime.processDowntimeBuffing()
             local autoEntry, autoTargetId = runtime.nextLongBuffCast()
             if autoEntry and autoTargetId and autoTargetId > 0 then
                 if autoEntry.autoBuffType == 'aa' then
-                    if runtime.isTargetInRange(autoEntry.spell, autoTargetId) then
+                    if runtime.buffPullHoldNote and not runtime.prepareRebuffApproach() then return end
+                    if not runtime.hasSuppressionField(mq.TLO.Me.ID()) and not buffActive(autoTargetId, 'Suppression Field')
+                        and runtime.isTargetInRange(autoEntry.spell, autoTargetId) then
                         runtime.fireAA(autoEntry.name, autoEntry, autoTargetId)
                     end
                     return
@@ -24039,7 +25245,12 @@ function runtime.processDowntimeBuffing()
             end
         end
 
-        -- 3. If a candidate buff was found, ensure it is memorized and cast
+        -- 3. Never memorize or cast a missing buff onto a suppressed target.
+        -- This also covers box requests and optional long-duration buff providers.
+        if candidate and candidateTargetId > 0
+            and (runtime.hasSuppressionField(mq.TLO.Me.ID()) or buffActive(candidateTargetId, 'Suppression Field')) then
+            candidate = nil
+        end
         if candidate then
             local curSlot = nil
             if isGemMatching(targetGem, candidate.spell) then
@@ -24060,6 +25271,7 @@ function runtime.processDowntimeBuffing()
                 return
             end
 
+            if candidate.when == 'missing buff' and candidate.cls ~= 'Brd' and runtime.buffPullHoldNote and not runtime.prepareRebuffApproach() then return end
             -- Needs to be swapped into targetGem
             if mq.TLO.Me.Sitting() or mq.TLO.Me.Ducking() then mq.cmd('/stand') end
             runtime.clearCursor()
@@ -24067,6 +25279,7 @@ function runtime.processDowntimeBuffing()
             runtime.isSwitchingSpells = true
             runtime.switchingSlot = targetGem
             runtime.switchingSpellName = candidate.spell
+            runtime.switchingBardSong = candidate.cls == 'Brd'
             runtime.interruptedSwap = nil
 
             print(string.format('\ay[Triune]\ax Downtime swap: memorizing "%s" into Gem %d for missing buff...', candidate.spell, targetGem))
@@ -24108,11 +25321,11 @@ function runtime.processDowntimeBuffing()
                 for _, g in ipairs(loadout.gems) do
                     if g and (tonumber(g.gem) or 1) == slot and g.spell and g.spell ~= '' and not isGemMatching(primarySpell, g.spell) then
                         local pctVal = tonumber(g.pct) or 100
-                        if pctVal > 0 and (not g.burn_only or ctrl.burn) and (g.when == 'missing buff' or g.when == 'always') then
+                        if pctVal > 0 and (not g.burn_only or ctrl.burn) and (g.when == 'missing buff' or g.when == 'always' or (g.trigger_join == 'Or' and (g.when2 == 'missing buff' or g.when2 == 'always'))) then
                             local targetId = runtime.resolveTargetId(g.target, g.cls, g.when, g.spell, pctVal, g)
                             if targetId and targetId > 0 and runtime.conditionMet(g.when, pctVal, g.spell, targetId, g.cls, g.target, g) then
                                 local lockedOut = castTracker and castTracker.isLockedOut(g.spell, targetId, g.kind)
-                                local hasReagents = hasSpellReagents(g.spell)
+                                local hasReagents = hasSpellReagents(g.spell, g.cls)
                                 if not lockedOut and hasReagents then
                                     lowerNeeded = true
                                     break
@@ -24131,6 +25344,7 @@ function runtime.processDowntimeBuffing()
                 runtime.isSwitchingSpells = true
                 runtime.switchingSlot = slot
                 runtime.switchingSpellName = primarySpell
+                runtime.switchingBardSong = false
 
                 print(string.format('\ag[Triune]\ax Restoring priority spell "%s" into Gem %d (not in combat)...', primarySpell, slot))
                 local memSuccess = runtime.tryMem(slot, primarySpell)
@@ -24176,6 +25390,24 @@ local function manualMovePolicy(engaged, approaching)
         return 'hold'
     end
     return ctrl.manual_auto_nav and 'move' or 'wait'
+end
+
+-- Observe the selected PC even while post-combat buffs or casts defer combatTick.
+function runtime.trackPullerPCTarget()
+    local id = tonumber(mq.TLO.Target.ID()) or 0
+    local typ = mq.TLO.Target.Type()
+    if not ctrl.running or ctrl.mode ~= 'Puller' or id <= 0
+        or (typ ~= 'PC' and typ ~= 'Player') or mq.TLO.Me.Dead()
+        or mq.TLO.Me.Combat() or mq.TLO.Me.CombatState() == 'COMBAT'
+        or runtime.anyXtarAlive(true) then
+        runtime.pullerPCTargetHold = nil
+        return
+    end
+    local hold = runtime.pullerPCTargetHold
+    local now = os.time()
+    if not hold or hold.id ~= id or hold.zone ~= runtime.lastZoneShort or hold.character ~= myName then
+        runtime.pullerPCTargetHold = { id = id, since = now, zone = runtime.lastZoneShort, character = myName }
+    end
 end
 
 local function combatTick()
@@ -24329,11 +25561,11 @@ local function combatTick()
         end
         local isBrd = false
         pcall(function() isBrd = (mq.TLO.Me.Class.ShortName() == 'BRD') end)
-        if castTracker.activeKind ~= 'Brd' and not isBrd then
+        if not runtime.pendingBardSong and castTracker.activeKind ~= 'Brd' and not isBrd then
             if navLoaded() then
                 local navActive = false
                 pcall(function() navActive = mq.TLO.Navigation.Active() or false end)
-                if navActive then pcall(function() mq.cmd('/nav stop') end) end
+                if navActive then pcall(function() runtime.traceMoveStop('/nav stop') end) end
             end
             if stickLoaded() then
                 pcall(function()
@@ -24367,6 +25599,7 @@ local function combatTick()
         end
         if not castTracker.failed then
             castTracker.recordSuccess(castTracker.activeSpell or castTracker.lastSpell, castTracker.activeTargetId)
+            runtime.noteMezResult(castTracker.activeSpell or castTracker.lastSpell, castTracker.activeTargetId, 'cast finished (not confirmed landed)')
         end
         -- kept for failure messages that arrive just after the cast ends
         castTracker.lastTargetId   = castTracker.activeTargetId
@@ -24424,6 +25657,10 @@ local function combatTick()
         runtime.pruneXtOverrides()
     end
     local forceId = runtime.forcedTargetId()
+    local combatLockedId = runtime.combatLockedTargetId()
+    if combatLockedId > 0 and ctrl.mode ~= 'Assist' then
+        forceId = combatLockedId
+    end
     if forceId and (mq.TLO.Target.ID() or 0) ~= forceId and setTarget(forceId) then
         stopMoving()
         pursuit.id = 0
@@ -24450,6 +25687,11 @@ local function combatTick()
     local isTargetDead = t() and (tDead or tType == 'Corpse' or tState == 'DEAD')
     if isTargetDead then
         clearTarget()
+        local nextId = ctrl.mode ~= 'Assist' and runtime.firstCombatXtargetId() or nil
+        if nextId then
+            setTarget(nextId)
+            forceId = nextId
+        end
     elseif t() and ctrl.mode ~= 'Manual' and runtime.isXtIgnoredId(t.ID() or 0) then
         -- (Manual keeps whatever the player targeted, like the name ignore
         -- list does; isHostileTarget() already stops the engine attacking it.)
@@ -24485,6 +25727,7 @@ local function combatTick()
         end
     end
     local engage = false
+    local assistPetTargetId = nil
     -- Manual mode with Stick off: we are fighting from where the player put us,
     -- so the approach timeout below must not mark the target unreachable.
     local manualHold = false
@@ -24497,7 +25740,9 @@ local function combatTick()
 
         local autoXtar = (ctrl.manual_auto_xtarget ~= false)
         if not haveNPC and autoXtar then
-            local xtarId = firstNPCXtarget(false)
+            -- Match Puller combat targeting: select the first living hostile
+            -- XTarget in slot order, never a lower-HP or closer enemy.
+            local xtarId = runtime.firstCombatXtargetId()
             if xtarId and isHostileTarget(xtarId) and setTarget(xtarId) then
                 haveNPC = true
                 stopMoving()
@@ -24526,7 +25771,7 @@ local function combatTick()
                 if ctrl.manual_stick == false and not isXtar and not inCombatState then
                     inReachNow = (distToId(id) <= styleReach(id)) and hasLoS(id)
                 end
-                local policy = manualMovePolicy(isXtar or inCombatState or inReachNow, pursuit.id == id)
+                local policy = manualMovePolicy(isXtar or inCombatState, pursuit.id == id)
                 if policy == 'move' then
                     if moveToward(id, desiredRange(id)) then
                         engage = true
@@ -24547,6 +25792,29 @@ local function combatTick()
             moveTowardLoc(ctrl.camp_loc.x, ctrl.camp_loc.y, ctrl.camp_loc.z, 15)
         end
     elseif ctrl.mode == 'Puller' then
+        -- Out of combat, allow the player to inspect or select a friendly
+        -- target without the pull engine clearing or replacing it.
+        local manualFriendly = false
+        if not mq.TLO.Me.Combat() and not anyXtarAlive(true) then
+            local selected = mq.TLO.Target
+            pcall(function()
+                manualFriendly = selected() and (selected.Type() == 'PC'
+                    or selected.Type() == 'Player' or selected.Type() == 'Corpse')
+            end)
+        end
+        if manualFriendly then
+            runtime.trackPullerPCTarget()
+            local hold = runtime.pullerPCTargetHold
+            if hold and hold.id == (mq.TLO.Target.ID() or 0)
+                and os.time() - hold.since >= 60 and clearTarget() then
+                runtime.pullerPCTargetHold = nil
+                print('\ay[Triune]\ax Friendly PC target timeout (60s); resuming pulling.')
+                haveNPC = false
+            else
+                stopMoving()
+                return
+            end
+        end
         if ctrl.submode == 'Camp' then
             if runtime.combatHold() then
                 stopMoving()
@@ -24585,6 +25853,16 @@ local function combatTick()
                 mq.cmd('/autofire off')
                 clearTarget()
                 haveNPC = false
+            end
+            -- Buff-wait applies to Hunt too, including a target selected just
+            -- before the message arrived. Do not interfere with incoming aggro.
+            if runtime.buffPullHoldRequested() and not mq.TLO.Me.Combat()
+                and not (runtime.anyXtarAlive and runtime.anyXtarAlive(true)) then
+                stopMoving()
+                if haveNPC then clearTarget(); haveNPC = false end
+                pursuit.id = 0
+                pursuit.lastNavTargetId = 0
+                return
             end
             local hasWps = (ctrl.waypoints and #ctrl.waypoints > 0 and ctrl.use_waypoints ~= false)
             local maxHuntZ = ctrl.hunter_z or 75
@@ -24842,7 +26120,7 @@ local function combatTick()
                         engage = true
                         if (os.clock() - (pursuit.lastCombatFaceAt or 0)) > 0.4 then
                             pursuit.lastCombatFaceAt = os.clock()
-                            mq.cmd('/face fast')
+                            mq.cmd(faceFastPrefix())
                         end
                         if ctrl.combat_style == 'Ranged' and runtime.serverAttackMode == 'Ranged' and not isCasting() then
                             -- Me.Combat() reading true doesn't mean we're firing
@@ -24866,7 +26144,7 @@ local function combatTick()
                         -- range until the retoggle caught up) and Spell never
                         -- auto-attacks -- its first gem cast is the tag.
                         engage = true
-                        mq.cmd('/face fast')
+                        mq.cmd(faceFastPrefix())
                         if ctrl.combat_style ~= 'Spell' and (mq.TLO.Me.Sitting() or mq.TLO.Me.Ducking()) then mq.cmd('/stand') end
                         if (ctrl.combat_style or 'Melee') == 'Melee' then
                             runtime.meleeAttackOn()
@@ -24877,11 +26155,11 @@ local function combatTick()
                         -- Spell pull: cast the pull spell from the Engagement
                         -- Distance; the tagged branch above takes over once it
                         -- lands (the mob shows on XTarget / turns on us).
-                        mq.cmd('/face fast')
+                        mq.cmd(faceFastPrefix())
                         runtime.castPullSpell(id)
                     elseif pullStyle == 'Pet' then
                         -- Pet pull: pets already dispatched above during approach
-                        mq.cmd('/face fast')
+                        mq.cmd(faceFastPrefix())
                         if distToId(id) <= 35 then
                             engage = true
                         else
@@ -24895,7 +26173,7 @@ local function combatTick()
                         -- Ranged pull: Throw Stone first, then the bow (through
                         -- the server ranged attack mode for every stance), then
                         -- melee as the last resort -- see pullTagRangedAttack.
-                        mq.cmd('/face fast')
+                        mq.cmd(faceFastPrefix())
                         runtime.pullTagRangedAttack(id)
                     end
                 elseif isXTargetId(id) then
@@ -24919,15 +26197,118 @@ local function combatTick()
         local maxNav = (ctrl and ctrl.xtar_nav_dist) or 150
         -- A forced XTarget outranks the Main Assist's target; it is engaged
         -- like a self-defense target (no assist-at % / engaged gate).
-        local maId = (not forceId) and maTargetId() or nil
+        local healerMode = ctrl.submode == 'Healer'
+        local maId = nil
+        if not forceId then
+            if healerMode then
+                -- Resolve MA without /assist, which would change the healer's target.
+                local pcId = runtime.maPcId()
+                if pcId then
+                    local fed = runtime.boxnetMaTarget(pcId)
+                    if fed then maId = fed.id
+                    elseif fed == nil then
+                        pcall(function() maId = mq.TLO.Spawn(pcId).Target.ID() end)
+                    end
+                end
+                if maId and (maId <= 0 or not targetIsEngaged(maId) or not isSpawnAlive(maId)) then maId = nil end
+            else
+                maId = maTargetId()
+            end
+        end
         local defendId = nil
         if not forceId and not maId and (ctrl.assist_self_defense ~= false) then
             defendId = runtime.findSelfDefenseTarget(maxNav)
         end
-        local id = forceId or maId or defendId
-        local isSelfDefense = (forceId ~= nil) or (not maId and defendId ~= nil)
+        -- Healer never acquires an enemy from MA, XTarget or self-defense.
+        -- Keep the player's existing target untouched for manual targeting.
+        local id = nil
+        if not healerMode then id = forceId or maId or defendId end
+        local isSelfDefense = not healerMode and ((forceId ~= nil) or (not maId and defendId ~= nil))
+        -- Track the assist target independently of the caster's selected target.
+        assistPetTargetId = forceId or maId or defendId
+        if assistPetTargetId ~= petState.lastAssistPetTargetId then
+            petState.lastAssistPetTargetId = assistPetTargetId
+            petState.lastCmdTargetId = 0
+        end
+        -- Assist mode follows the MA's current target, even during combat.
+        -- Combat target locking is reserved for Manual and Puller modes.
+        local lockedAssistId = 0
 
-        if ctrl.submode == 'Backline' then
+        -- A selected hostile XTarget is an ongoing melee fight, even if the
+        -- MA resolver points elsewhere or its assist-at threshold is unmet.
+        -- Preserve explicit force-target precedence.
+        if ctrl.submode == 'Chase' and ctrl.combat_style == 'Melee' and not forceId and not maId then
+            local selectedId = 0
+            pcall(function()
+                local t = mq.TLO.Target
+                if t() and not t.Dead() and (t.Type() == 'NPC' or t.Type() == 'Pet') then
+                    selectedId = tonumber(t.ID()) or 0
+                end
+            end)
+            if selectedId > 0 and isXTargetId(selectedId)
+                and isHostileTarget(selectedId) and not isSpawnPetOrPlayer(selectedId)
+                and not isUnreachable(selectedId)
+                and distToId(selectedId) <= maxNav then
+                id = selectedId
+                isSelfDefense = true
+            end
+        end
+
+        -- Assist Chase must not abandon a live melee target just because the
+        -- MA-target resolver temporarily returns nil. That resolver requires
+        -- engagement evidence which can be missing on emulation clients even
+        -- while the mob is fighting the group. Otherwise chaseMA() follows the
+        -- MA at 15 ft and the character idles 30-50 ft from the NPC.
+        if ctrl.submode == 'Chase' and not id then
+            local currentId = 0
+            pcall(function()
+                local t = mq.TLO.Target
+                if t() and (t.Type() == 'NPC' or t.Type() == 'Pet') and
+                    not t.Dead() and t.Type() ~= 'Corpse' then
+                    currentId = t.ID() or 0
+                end
+            end)
+            if currentId > 0 and distToId(currentId) <= maxNav and
+                not isSpawnPetOrPlayer(currentId) and isHostileTarget(currentId) and
+                (isXTargetId(currentId) or runtime.targetIsEngaged(currentId)) then
+                id = currentId
+                isSelfDefense = true
+            end
+        end
+
+        -- Assist Chase: a hostile NPC on XTarget is sufficient evidence of
+        -- an active fight even when the MA's target cannot be resolved and
+        -- our current target is empty. Previous fallback only inspected the
+        -- currently selected target, leaving the character idle near XTargets.
+        if ctrl.submode == 'Chase' and not id then
+            local bestId, bestDist = nil, maxNav + 1
+            local slots = 13
+            pcall(function() slots = tonumber(mq.TLO.Me.XTargetSlots()) or 13 end)
+            for i = 1, slots do
+                local ok, xt = pcall(function() return mq.TLO.Me.XTarget(i) end)
+                if ok and xt then
+                    pcall(function()
+                        local xid = tonumber(xt.ID()) or 0
+                        if xid > 0 and not isUnreachable(xid)
+                            and not isSpawnPetOrPlayer(xid)
+                            and not isGroupOrRaidMember(xid)
+                            and not isIgnored(xt.CleanName())
+                            and isHostileTarget(xid) then
+                            local distance = distToId(xid)
+                            if distance <= maxNav and distance < bestDist then
+                                bestId, bestDist = xid, distance
+                            end
+                        end
+                    end)
+                end
+            end
+            if bestId then
+                id = bestId
+                isSelfDefense = true
+            end
+        end
+
+        if ctrl.submode == 'Backline' or ctrl.submode == 'Healer' then
             local closingOnMob = false
             if id then
                 if mq.TLO.Target.ID() ~= id then setTarget(id) end
@@ -24935,10 +26316,9 @@ local function combatTick()
                 local canAttack = isSelfDefense or (pctHP(id) <= (ctrl.assist_at or 100) and targetIsEngaged(id))
                 if canAttack and distToId(id) <= maxNav then
                     closingOnMob = true
-                    -- Backline never closes on the mob, so "in reach" has to be
-                    -- judged by the active style: bow/caster reach for
-                    -- Ranged/Spell, melee reach otherwise.
-                    local reach = ((ctrl.combat_style or 'Melee') == 'Melee') and maxMeleeDistance(id) or (ctrl.ranged_dist or 40)
+                    -- Backline never enters melee range. Use the ranged/caster
+                    -- reach even if the global combat style is Melee.
+                    local reach = ctrl.ranged_dist or 40
                     if distToId(id) <= reach and hasLoS(id) then
                         engage = true
                     end
@@ -24954,11 +26334,16 @@ local function combatTick()
             if id then
                 if mq.TLO.Target.ID() ~= id then setTarget(id) end
                 haveNPC = true
-                local canAttack = isSelfDefense or (pctHP(id) <= (ctrl.assist_at or 100) and targetIsEngaged(id))
+                local canAttack = isSelfDefense or (pctHP(id) <= (ctrl.assist_at or 100) and
+                    (targetIsEngaged(id) or (ctrl.submode == 'Chase' and isXTargetId(id))))
                 if canAttack then
                     if distToId(id) <= maxNav then
                         closingOnMob = true
-                        if moveToward(id, desiredRange(id)) then engage = true end
+                        -- A valid Assist combat target stays engaged even when moveToward()
+                        -- reports false (e.g. an already-running Stick command). Otherwise
+                        -- the auto-attack section below immediately issues /stick off.
+                        engage = true
+                        moveToward(id, desiredRange(id))
                     end
                 end
             else
@@ -24981,7 +26366,7 @@ local function combatTick()
     -- Assist Backline never closes on the mob, so "not in reach after 15 s" is
     -- its normal state; the watchdog would mark every target unreachable and
     -- flap. Skip it there.
-    local noApproachMode = (ctrl.mode == 'Assist' and ctrl.submode == 'Backline')
+    local noApproachMode = (ctrl.mode == 'Assist' and (ctrl.submode == 'Backline' or ctrl.submode == 'Healer'))
     if haveNPC and not manualHold and not noApproachMode and (ctrl.mode ~= 'Manual' or isXTargetId(mq.TLO.Target.ID() or 0) or inCombatNow) then
         local tid = mq.TLO.Target.ID() or 0
         if tid > 0 then
@@ -25087,6 +26472,20 @@ local function combatTick()
     --   Spell  -> never auto-attacks; just holds ranged_dist, faces, and re-closes if the mob drifts
     local xtarActive = anyXtarAlive()
     local style = ctrl and ctrl.combat_style or 'Melee'
+    local isAssistBackline = ctrl.mode == 'Assist' and (ctrl.submode == 'Backline' or ctrl.submode == 'Healer')
+    -- A backline character can enter this tick with melee auto-attack already
+    -- enabled by a previous mode, an external command, or a failed ranged-mode
+    -- switch. Turn it off before proximity can cause a melee swing.
+    if isAssistBackline and mq.TLO.Me.Combat() and
+        (style ~= 'Ranged' or runtime.serverAttackMode ~= 'Ranged' or runtime.serverAttackModeAssumed) then
+        mq.cmd('/attack off')
+    end
+    -- In Backline, Melee style behaves like Spell style: no auto-attack.
+    -- Explicit Ranged style may still use ranged attacks.
+    if isAssistBackline and style == 'Melee' then
+        style = 'Spell'
+        if mq.TLO.Me.Combat() then mq.cmd('/attack off') end
+    end
     local tid = mq.TLO.Target.ID() or 0
     local isPullStandBack = (ctrl.mode == 'Puller' and ctrl.pull_stand_back and (ctrl.pull_style or 'Melee') ~= 'Melee')
     local autoAttackOk = false
@@ -25146,14 +26545,14 @@ local function combatTick()
                             pcall(function()
                                 local dRange = math.floor(desiredRange(tid))
                                 if (mq.TLO.Stick.Active() or mq.TLO.Stick.Status() == 'ON') and (mq.TLO.Stick.MoveBehind() or pursuit.lastFrontStickDist ~= dRange) then
-                                    mq.cmdf('/stick id %d %d', tid, dRange)
+                                    runtime.stickCommand('/stick id %d %d', tid, dRange)
                                     pursuit.lastFrontStickDist = dRange
                                 end
                             end)
                         end
                         if (os.clock() - (pursuit.lastCombatFaceAt or 0)) > 0.4 then
                             pursuit.lastCombatFaceAt = os.clock()
-                            mq.cmd('/face fast')
+                            mq.cmd(faceFastPrefix())
                         end
                     else
                         runtime.positionBehindTarget(tid, desiredRange(tid))
@@ -25161,10 +26560,10 @@ local function combatTick()
                 else
                     if (os.clock() - (pursuit.lastCombatFaceAt or 0)) > 0.4 then
                         pursuit.lastCombatFaceAt = os.clock()
-                        mq.cmd('/face fast')
+                        mq.cmd(faceFastPrefix())
                     end
                 end
-            elseif not isMoveActive() and curDist > maxReach and tid > 0 then
+            elseif not isAssistBackline and not isMoveActive() and curDist > maxReach and tid > 0 then
                 -- Mob moved, was pushed, or is out of striking/ranged reach: re-close distance.
                 -- Ranged/Spell wait for the current cast to finish first -- starting a
                 -- nav mid-cast just interrupts it for a few units of drift.
@@ -25180,10 +26579,20 @@ local function combatTick()
             if mq.TLO.Me.AutoFire() then
                 mq.cmd('/autofire off')
             end
-            if stickLoaded() then
+            -- Do not cancel an active Assist Chase approach just because the
+            -- auto-attack eligibility gate was false for this tick. The pursuit
+            -- routine owns Stick until the target is gone or following resumes.
+            local chasePursuing = ctrl.running and ctrl.mode == 'Assist'
+                and ctrl.submode == 'Chase' and ctrl.combat_style == 'Melee'
+                and tid > 0 and haveNPC and isHostileTarget(tid)
+                and (pursuit.id == tid or pursuit.approachTargetId == tid)
+            chasePursuing = chasePursuing or (ctrl.running and ctrl.mode == 'Assist'
+                and ctrl.submode == 'Chase' and ctrl.chase and pursuit.id == runtime.maPcId()
+                and pursuit.approachMode == 'stick')
+            if stickLoaded() and not chasePursuing then
                 pcall(function()
                     if mq.TLO.Stick.Active() or mq.TLO.Stick.Status() == 'ON' then
-                        mq.cmd('/stick off')
+                        runtime.traceMoveStop('/stick off')
                     end
                 end)
             end
@@ -25206,14 +26615,9 @@ local function combatTick()
     --
     -- A manually-clicked target reaches haveNPC+engage on a clean, isolated
     -- tick and the single send always lands. A self-directed mode's own
-    -- target (Hunter/Pet Tank's findRoamTarget) instead flips engage=true on
-    -- whatever tick moveToward finishes closing distance -- the same tick that
-    -- can also be issuing a stop/face/cast command, and pets have sometimes
-    -- been observed just standing at the target when that happens (reported:
-    -- pets "just sit there" after auto-acquire, but "go right away" on a
-    -- manual click). Rather than one-shot per target, also retry periodically
-    -- while still engaged on the same target so a lost first attempt corrects
-    -- itself within a few seconds instead of leaving pets idle for the fight.
+    -- target (Hunter/Pet Tank's findRoamTarget) can also flip engage=true
+    -- during movement. Issue one attack command per engaged target, not
+    -- repeated periodic retries that spam the chat log.
     --
     -- Advanced Pet Discipline AA / Pet Hold:
     -- "#petcmd hold all" is a toggle command.
@@ -25258,33 +26662,49 @@ local function combatTick()
         and haveNPC and not engage
         and (ctrl.submode == 'Hunt' or (ctrl.submode == 'Camp' and runtime.pullState == 'TO_MOB')))
 
-    if petHoldEnabled and (not (haveNPC and engage) or isPullingToCamp) and not isHuntPetApproach then
+    local assistMode = ctrl.mode == 'Assist'
+    local assistPetReady = assistMode and assistPetTargetId and isSpawnAlive(assistPetTargetId)
+        and isHostileTarget(assistPetTargetId) and targetIsEngaged(assistPetTargetId)
+        and distToId(assistPetTargetId) <= (ctrl.xtar_nav_dist or 150)
+        and (pctHP(assistPetTargetId) or 100) <= (ctrl.assist_at or 100)
+    local petEngage = (not assistMode and haveNPC and engage) or (assistMode and assistPetReady)
+    if petHoldEnabled and (not petEngage or isPullingToCamp) and not isHuntPetApproach then
         if not petState.petHoldActive then
             mq.cmd('/say #petcmd hold all')
+            mq.cmd('/say #petcmd back all')
             petState.petHoldActive = true
         end
     end
 
-    if haveNPC and engage and canCommandPets and not isPullingToCamp then
+    if petEngage and canCommandPets and not isPullingToCamp then
         if ctrl.mode == 'Manual' then
             setManualHunterPetHold(false)
         end
-        tid = mq.TLO.Target.ID() or 0
-        local dueForRetry = (os.clock() - (petState.lastCmdAt or 0)) > 5.0
-        if (tid ~= petState.lastCmdTargetId or dueForRetry) and not isCasting() then
+        tid = assistMode and assistPetTargetId or (mq.TLO.Target.ID() or 0)
+        -- Send only once per target. Repeated /say commands every five seconds
+        -- spam chat and can unnecessarily reissue pet attack orders.
+        if tid ~= petState.lastCmdTargetId and not isCasting() then
             local tgtHp = pctHP(tid) or 100
             -- Self-directed modes: character is leading combat directly, skip external MA aggro gate.
             -- Assist modes: require player/tank has started hitting AND HP threshold met.
             local selfDirected = (ctrl.mode == 'Manual' or ctrl.mode == 'Puller')
-            local engageOk = selfDirected or (playerHasAggro(tid) and playerIsEngagingTarget(tid))
+            local engageOk = assistMode or selfDirected
             if tgtHp <= assistThreshold then
                 if engageOk then
                     -- Threshold met: send attack.
+                    local originalId = mq.TLO.Target.ID() or 0
+                    local selected = originalId == tid or (assistMode and setTarget(tid))
+                    if selected then
                     mq.cmd('/say #petcmd attack all')
+                    if assistMode and originalId ~= tid then
+                        if originalId > 0 and isSpawnAlive(originalId) then setTarget(originalId)
+                        else runtime.clearTarget() end
+                    end
                     petState.lastCmdTargetId = tid
                     petState.lastCmdAt = os.clock()
                     petState.petHoldActive = false
                     petState.holdIssuedForId = 0
+                    end
                 end
             elseif petHoldEnabled and not petState.petHoldActive then
                 mq.cmd('/say #petcmd hold all')
@@ -25346,7 +26766,7 @@ local function combatTick()
                     bossOk = not not (bs() and bs.Named())
                 end
                 if id and bossOk and conditionMet(a.when, aPct, name, id, a.cls, a.target, a) then
-                    if not isDet or (isHostileTarget(id) and isTargetInRange(name, id, a)) then
+                    if baseTok(a.target) == 'None' or not isDet or (isHostileTarget(id) and isTargetInRange(name, id, a)) then
                         fireAA(name, a, id)
                     end
                 end
@@ -25382,7 +26802,7 @@ local function combatTick()
                 if actPct == nil then actPct = 100 end
                 local id = resolveTargetId(act.target, act.cls, act.when, name, actPct, act)
                 if id and id > 0 then
-                    if not isDet or (isHostileTarget(id) and isTargetInRange(name, id)) then
+                    if baseTok(act.target) == 'None' or not isDet or (isHostileTarget(id) and isTargetInRange(name, id)) then
                         if isSkillReady(name) then
                             fireSkill(name, act, id)
                         end
@@ -25409,7 +26829,7 @@ local function combatTick()
                             bossOk = not not (s() and s.Named())
                         end
                         if bossOk then
-                            if not isDet or (isHostileTarget(id) and isTargetInRange(name, id)) then
+                            if baseTok(act.target) == 'None' or not isDet or (isHostileTarget(id) and isTargetInRange(name, id)) then
                                 if isSkillReady(name) then
                                     eligibleActions[#eligibleActions + 1] = { name = name, entry = act, id = id }
                                 end
@@ -25449,7 +26869,7 @@ local function combatTick()
                         bossOk = not not (s() and s.Named())
                     end
                     if bossOk then
-                        if not isDet or (isHostileTarget(id) and isTargetInRange(name, id)) then
+                        if baseTok(d.target) == 'None' or not isDet or (isHostileTarget(id) and isTargetInRange(name, id)) then
                             local ready = isDiscReady(name)
                             if ready then
                                 eligibleDiscs[#eligibleDiscs + 1] = { name = name, entry = d, id = id }
@@ -25531,7 +26951,7 @@ local function combatTick()
     local inRealCombat = isCombat() or anyXtarAlive(true) or countNPCXtarget() > 0 or mq.TLO.Me.Combat() or (mq.TLO.Me.CombatState and mq.TLO.Me.CombatState() == 'COMBAT') or runtime.hasDowntimeAggroThreat()
     local gemCasted = false
 
-    if combatReady and not spellCastedThisTick and not isCasting() and not isMoveActive() and canCastMove then
+    if not spellCastedThisTick and not isCasting() and not runtime.pendingBardSong then
         if not isCasting() and runtime.restoreTargetId ~= nil then
             local rId = runtime.restoreTargetId
             runtime.restoreTargetId = nil
@@ -25558,7 +26978,8 @@ local function combatTick()
                         end
                     end
 
-                    if isMemmed then
+                    local mobileSong = g.cls == 'Brd' and (g.when == 'missing buff' or (g.trigger_join and g.trigger_join ~= 'Only' and g.when2 == 'missing buff'))
+                    if isMemmed and (mobileSong or (combatReady and not isMoveActive() and canCastMove)) then
                         local pctVal = tonumber(g.pct)
                         if pctVal == nil then pctVal = 100 end
                         local isEnabled = (pctVal > 0)
@@ -25576,6 +26997,13 @@ local function combatTick()
                             local condOk = false
                             if not lockedOut then
                                 condOk = not not (id and conditionMet(g.when, pctVal, g.spell, id, g.cls, g.target, g))
+                                if ctrl.debug_mode and mobileSong then
+                                    runtime.bardRebuffDiag = runtime.bardRebuffDiag or {}
+                                    if os.time() - (runtime.bardRebuffDiag[g.spell] or 0) >= 10 then
+                                        runtime.bardRebuffDiag[g.spell] = os.time()
+                                        print(string.format('[Triune bard rebuff] %s gem=%d target=%s condition=%s active=%s ready=%s', g.spell, actualGem, tostring(id), tostring(condOk), tostring(id and buffActive(id, g.spell)), tostring(mq.TLO.Me.SpellReady(g.spell)())))
+                                    end
+                                end
                                 if condOk then
                                     local castLimitOk = true
                                     local maxC = tonumber(g.max_casts) or 0
@@ -25590,10 +27018,10 @@ local function combatTick()
                                         if targetValid and castGem(actualGem, g, id) then
                                             gemCasted = true
                                             spellCastedThisTick = true
-                                            if g.when == 'missing buff' then
+                                            if g.when == 'missing buff' or (g.trigger_join ~= nil and g.trigger_join ~= 'Only' and g.when2 == 'missing buff') then
                                                 local bene = false
                                                 pcall(function() bene = mq.TLO.Spell(g.spell).Beneficial() end)
-                                                if bene then markSung(sungKey(g.spell, id), g.cls) end
+                                                if (bene or mobileSong) and (mobileSong or not isMaintainableHoT(g.spell, g)) then markSung(sungKey(g.spell, id), g.cls) end
                                             end
                                             break
                                         end
@@ -25641,6 +27069,158 @@ local function combatTick()
     end
 
     runtime.runCombatCategories(categoryRunners)
+end
+
+-- Dedicated post-combat buff pass. Puller waypoint navigation normally starts
+-- moving again before the ordinary gem pass, which requires !isMoveActive().
+-- Hold the route briefly and service missing-pet and missing-buff gems while stationary.
+
+-- Explicit one-shot refresh, independent of automatic downtime buffing.
+function runtime.requestManualRebuff()
+    if not ctrl.running then
+        print('[Triune] Rebuff Now unavailable while paused.')
+        return
+    end
+    if runtime.manualRebuff then return end
+    local q = { index = 1, entries = {}, sent = 0, skipped = 0 }
+    for _, kind in ipairs({'gems', 'aas', 'discs', 'actions', 'clickies'}) do
+        for key, e in pairs(loadout[kind] or {}) do
+            if e.enabled ~= false and (kind == 'gems' or kind == 'clickies' or e.enabled)
+                and (e.when == 'missing buff' or ((e.trigger_join == 'And' or e.trigger_join == 'Or') and e.when2 == 'missing buff')) then
+                local name = kind == 'gems' and e.spell or kind == 'clickies' and ((e.spell and e.spell ~= '') and e.spell or e.name) or key
+                if name and name ~= '' then
+                    q.entries[#q.entries+1] = { kind = kind, key = key, name = name, entry = e }
+                end
+            end
+        end
+    end
+    runtime.manualRebuff = q
+    print(string.format('[Triune] Rebuff Now: queued %d actions.', #q.entries))
+end
+
+function runtime.finishManualRebuff()
+    local q = runtime.manualRebuff
+    runtime.manualRebuff = nil
+    if q and q.hold then
+        runtime.buffPullHold.untilAt = 0
+        runtime.buffPullHoldTick()
+    end
+end
+
+function runtime.manualRebuffTick()
+    local q = runtime.manualRebuff
+    if not q then return false end
+    if not ctrl.running or mq.TLO.Me.Dead() then runtime.finishManualRebuff(); return false end
+    if isCombat() or runtime.hasDowntimeAggroThreat() then return false end
+    if not q.hold and #q.entries > 0 and ctrl.mode == 'Assist' and ctrl.request_puller_pause_rebuffs ~= false then
+        q.hold = true
+        runtime.buffPullHoldTick()
+    end
+    if q.hold and not runtime.rebuffApproachReady() then return true end
+    if isMoveActive() then stopMoving() end
+    if isCasting() or isCastingOrStarting() or mq.TLO.Me.Moving() or runtime.pendingBardSong then return true end
+    if runtime.pendingDowntimeReady then runtime.tickPendingDowntimeReady(); return true end
+    if q.nextAt and os.clock() < q.nextAt then return true end
+    local item = q.entries[q.index]
+    if not item then
+        runtime.finishManualRebuff()
+        print(string.format('[Triune] Rebuff Now complete: %d issued, %d skipped.', q.sent, q.skipped))
+        return false
+    end
+    local e = setmetatable({ manual_rebuff = true }, { __index = item.entry })
+    local id = runtime.resolveTargetId(e.target, e.cls, 'always', item.name, 100, e)
+    local function advance(ok)
+        q.index = q.index + 1; q.started = nil
+        q.nextAt = os.clock() + 1.5
+        if ok then q.sent = q.sent + 1 else
+            q.skipped = q.skipped + 1
+            print('[Triune] Rebuff Now skipped: ' .. tostring(item.name))
+        end
+    end
+    if not id or id <= 0 or runtime.isDetrimentalAction(item.name, e.target, e) then advance(false); return true end
+    if runtime.rebuffSuppressed(e, id) then advance(false); return true end
+    q.started = q.started or os.clock()
+    if os.clock() - q.started > 12 then advance(false); return true end
+    local ok = false
+    if item.kind == 'gems' then
+        local slot = tonumber(e.gem) or math.min(item.key, 12)
+        local actual = tonumber(mq.TLO.Me.Gem(e.spell)())
+        if actual and actual > 0 then slot = actual end
+        if not isGemMatching(slot, e.spell) then
+            if not runtime.tryMem(slot, e.spell) then advance(false) end
+            return true
+        end
+        ok = runtime.castGem(slot, e, id)
+    elseif item.kind == 'aas' then ok = runtime.fireAA(item.name, e, id)
+    elseif item.kind == 'discs' then ok = runtime.fireDisc(item.name, e, id)
+    elseif item.kind == 'actions' then ok = runtime.fireSkill(item.name, e, id)
+    elseif item.kind == 'clickies' then ok = runtime.useClickie(e, id) end
+    if ok then advance(true) end
+    return true
+end
+
+function runtime.postCombatBuffTick()
+    local state = runtime.postCombatBuff
+    if not state then return false end
+    if not ctrl.running or mq.TLO.Me.Dead() then
+        runtime.postCombatBuff = nil
+        return false
+    end
+    if isCombat() or (runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat()) then
+        runtime.postCombatBuff = nil
+        return false
+    end
+    if os.clock() - state.started > 45 then
+        runtime.postCombatBuff = nil
+        return false
+    end
+    local needsStationary = false
+    for i, g in ipairs(loadout.gems or {}) do
+        if g and g.cls ~= 'Brd' and g.spell and g.spell ~= '' and (g.when == 'missing pet' or g.when == 'missing buff')
+            and (tonumber(g.pct) or 100) > 0 and (not g.burn_only or ctrl.burn) then
+            local gem = tonumber(g.gem) or math.min(i, 12)
+            if isGemMatching(gem, g.spell) then
+                local id = runtime.resolveTargetId(g.target, g.cls, g.when, g.spell, tonumber(g.pct) or 100, g)
+                if id and runtime.conditionMet(g.when, tonumber(g.pct) or 100, g.spell, id, g.cls, g.target, g) then
+                    needsStationary = true
+                    break
+                end
+            end
+        end
+    end
+    if not needsStationary then runtime.postCombatBuff = nil; return false end
+    if not state.stopped or isMoveActive() then
+        stopMoving()
+        state.stopped = true
+    end
+    if isCasting() or isCastingOrStarting() or mq.TLO.Me.Moving() or isMoveActive() then
+        return true
+    end
+
+    local pending = false
+    for i, g in ipairs(loadout.gems or {}) do
+        if g and g.cls ~= 'Brd' and g.spell and g.spell ~= '' and (g.when == 'missing pet' or g.when == 'missing buff')
+            and (tonumber(g.pct) or 100) > 0 and (not g.burn_only or ctrl.burn) then
+            local gem = tonumber(g.gem) or math.min(i, 12)
+            if isGemMatching(gem, g.spell) then
+                local id = runtime.resolveTargetId(g.target, g.cls, g.when, g.spell, tonumber(g.pct) or 100, g)
+                if id and runtime.conditionMet(g.when, tonumber(g.pct) or 100, g.spell, id, g.cls, g.target, g) then
+                    pending = true
+                    if runtime.castGem(gem, g, id) then
+                        state.lastCast = os.clock()
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    -- Leave time for spell cooldowns and target updates, but don't trap the
+    -- waypoint patrol indefinitely if a summon or buff is uncastable.
+    if not pending or (os.clock() - (state.lastCast or state.started)) > 8 then
+        runtime.postCombatBuff = nil
+        return false
+    end
+    return true
 end
 
 local function normalizeCommandKey(text)
@@ -25703,6 +27283,30 @@ local function setTriuneMode(arg1, arg2)
     local modeChanged = (ctrl.mode ~= newMode) or (ctrl.submode ~= newSubmode)
     ctrl.mode = newMode
     ctrl.submode = newSubmode
+    if newMode == 'Assist' then
+        if newSubmode == 'Chase' then ctrl.chase = true
+        elseif newSubmode == 'Camp' then ctrl.chase = false end
+    end
+
+    -- Explicit /ac assist camp resets the camp anchor to our current position,
+    -- including when Assist Camp was already the active mode.
+    if k1 == 'assist' and k2 == 'camp' then
+        local mx, my, mz = mq.TLO.Me.X(), mq.TLO.Me.Y(), mq.TLO.Me.Z()
+        if mx ~= nil and my ~= nil and mz ~= nil then
+            ctrl.camp_loc = { x = mx, y = my, z = mz }
+            print(string.format('\ag[Triune]\ax Assist camp set to Y:%.1f X:%.1f Z:%.1f.', my, mx, mz))
+        else
+            print('\ar[Triune]\ax Unable to read current location; camp unchanged.')
+        end
+    end
+
+    -- Explicit /ac assist chase clears any previously stored camp anchor,
+    -- even when Chase is already the active submode.
+    if k1 == 'assist' and k2 == 'chase' then
+        ctrl.camp_loc = nil
+        print('\ag[Triune]\ax Assist camp location cleared.')
+    end
+
     if modeChanged then
         -- A mid-pull mode switch used to leave nav running toward the old mob
         -- and a stale pullState suppressing auto-attack / holding pets.
@@ -25749,6 +27353,73 @@ function runtime.triuneToggle()
     runtime.setRunning(not ctrl.running)
 end
 
+function runtime.switchToMainAssistTarget()
+    if not ctrl.running then
+        print('[Triune] Switch target unavailable while paused.')
+        return
+    end
+    if isCastingOrStarting() or getActiveTargetRequiredCastingId() then
+        print('[Triune] Switch target unavailable while casting; retry after the cast.')
+        return
+    end
+    local maId = runtime.maPcId()
+    local name = maId and mq.TLO.Spawn(maId).CleanName()
+    if not name or name == '' then
+        print('[Triune] Main Assist is not available.')
+        return
+    end
+    local oldId = mq.TLO.Target.ID() or 0
+    local pets = hasActivePet()
+    local wasAttack = mq.TLO.Me.Combat()
+    stopMoving()
+    if wasAttack then mq.cmd('/attack off') end
+    if pets then
+        mq.cmd('/pet back off')
+        mq.cmd('/say #petcmd back all')
+    end
+    mq.cmd('/target clear')
+    mq.delay(500, function() return (mq.TLO.Target.ID() or 0) == 0 end)
+    if (mq.TLO.Target.ID() or 0) ~= 0 then
+        print('[Triune] Could not clear target; switch cancelled.')
+        if wasAttack then mq.cmd('/attack on') end
+        petState.lastCmdTargetId = 0
+        return
+    end
+    mq.cmdf('/assist %s', name)
+    mq.delay(2000, function() return (mq.TLO.Target.ID() or 0) > 0 end)
+    local id = mq.TLO.Target.ID() or 0
+    if id <= 0 or not isSpawnAlive(id) or not isHostileTarget(id) or isSpawnPetOrPlayer(id) then
+        if oldId > 0 and isSpawnAlive(oldId) then runtime.setTarget(oldId)
+        else runtime.clearTarget() end
+        petState.lastCmdTargetId = 0
+        if wasAttack and isHostileTarget(mq.TLO.Target.ID() or 0) then mq.cmd('/attack on') end
+        print('[Triune] Main Assist has no valid hostile target; switch cancelled.')
+        return
+    end
+    runtime.xtForceId = 0
+    runtime.maTargetCache = { tick = runtime.tickSerial, id = id }
+    runtime.lastAssistCmdAt = os.clock()
+    pursuit.id = 0
+    pursuit.lastNavTargetId = 0
+    if ctrl.mode == 'Puller' then
+        runtime.pullTargetId = id
+        runtime.pullState = 'FIGHTING'
+    end
+    if pets then
+        mq.cmd('/pet attack')
+        mq.cmd('/say #petcmd attack all')
+        petState.lastCmdTargetId = id
+        petState.lastAssistPetTargetId = id
+        petState.lastCmdAt = os.clock()
+        petState.petHoldActive = false
+        petState.holdIssuedForId = 0
+    end
+    if wasAttack and not (ctrl.mode == 'Assist' and (ctrl.submode == 'Healer' or ctrl.submode == 'Backline')) then
+        mq.cmd('/attack on')
+    end
+    print(string.format('[Triune] Switched to Main Assist target: %s (#%d).', tostring(mq.TLO.Target.CleanName()), id))
+end
+
 local function triuneCommand(...)
     local args = { ... }
     local cmd = ''
@@ -25770,6 +27441,23 @@ local function triuneCommand(...)
         runtime.setRunning(false)
     elseif cmd == 'restart' or cmd == 'reload' then
         runtime.restartScript()
+    elseif cmd == 'switchtarget' then
+        runtime.switchToMainAssistTarget()
+    elseif cmd == 'rebuffnow' then
+        runtime.requestManualRebuff()
+    elseif cmd == 'announce' then
+        ctrl.bc_announcements_enabled = ctrl.bc_announcements_enabled == false
+        runtime.saveLoadout(true)
+        print('[Triune] /bc Announcements: ' .. (ctrl.bc_announcements_enabled and 'ON' or 'OFF'))
+    elseif cmd == 'minimize' then
+        local sub = tostring(args[2] or ''):lower()
+        if sub == 'on' then runtime.minimizeRequest = true
+        elseif sub == 'off' then runtime.minimizeRequest = false
+        elseif sub == '' then
+            local current = runtime.minimizeRequest
+            if current == nil then current = runtime.mainCollapsed end
+            runtime.minimizeRequest = not current
+        else print('Usage: /ac minimize [on|off]') end
     elseif cmd == 'status' then
         local modeStr = ctrl.mode
         if MODES.SUBMODES[ctrl.mode] then modeStr = modeStr .. ' (' .. ctrl.submode .. ')' end
@@ -25825,6 +27513,10 @@ local function triuneCommand(...)
         print('  \ag/ac log [on|off|path]\ax - Write all Triune chat + debug output to a log file')
         print('  \ag/ac dump\ax - Write a one-shot diagnostic snapshot file (settings, state, recent log)')
         print('  \ag/ac status\ax - Print running state and mode')
+        print('  \ag/ac switchtarget\ax - Force assist MA and redirect pets')
+        print('  \ag/ac rebuffnow\ax - Queue Rebuff Now actions')
+        print('  \ag/ac announce\ax - Toggle master /bc Announcements')
+        print('  \ag/ac minimize [on|off]\ax - Collapse or expand the main window')
         print('  \ag/ac compact | mini\ax - Toggle compact mini-window mode')
         print('  \ag/ac ghost [on|off]\ax - Ghost mode for the compact window: the frame fades when the mouse is away')
         print('  \ag/ac scale [0.75-2.0|reset]\ax - Scale every Triune window (per-window overrides on Settings -> Window Layout)')
@@ -26145,7 +27837,7 @@ local function triuneCommand(...)
                 ctrl.chase and '\agENABLED\ax' or '\arDISABLED\ax', ctrl.chase_dist or 15))
         end
     elseif cmd == 'clearcursor' or cmd == 'autoinv' or cmd == 'cursor' then
-        clearCursor()
+        clearCursor(true)
     elseif cmd == 'scale' or cmd == 'uiscale' then
         local sub = args[2] and string.lower(args[2]) or ''
         if sub == 'reset' then
@@ -26225,15 +27917,16 @@ local function triuneCommand(...)
     elseif cmd == 'wp' or cmd == 'waypoint' or cmd == 'waypoints' then
         ctrl.waypoints = ctrl.waypoints or {}
         local sub = args[2] and string.lower(args[2]) or ''
-        if sub == 'add' then
+        if sub == 'add' or sub == 'target' or sub == 'addtarget' then
+            local fromTarget = sub == 'target' or sub == 'addtarget'
             local wpName = args[3] or ''
             for i = 4, #args do wpName = wpName .. ' ' .. args[i] end
-            local wpNum, name, x, y, z = runtime.wpAdd(wpName)
+            local wpNum, name, x, y, z = runtime.wpAdd(wpName, fromTarget)
             if wpNum then
                 print(string.format('\ag[Triune]\ax Added Waypoint #%d "%s" @ loc (Y:%.1f, X:%.1f, Z:%.1f)', wpNum, name,
                     y, x, z))
             else
-                print('\ar[Triune]\ax Failed to add waypoint -- location unavailable.')
+                print('\ar[Triune]\ax Failed to add waypoint -- location unavailable or no valid target.')
             end
         elseif sub == 'clear' or sub == 'reset' then
             runtime.wpClear()
@@ -26635,9 +28328,137 @@ function runtime.loopStep(label, fn, ...)
     return ok
 end
 
+-- Do not run game actions at character select, loading, or while zoning.
+-- MQ reports INGAME only when a character is fully in the world.
+local function triuneInGame()
+    local state
+    pcall(function() state = mq.TLO.MacroQuest.GameState() end)
+    if state ~= nil then
+        local value = tostring(state):upper()
+        if value ~= 'INGAME' and value ~= '5' then return false end
+    end
+    local id = 0
+    pcall(function() id = tonumber(mq.TLO.Me.ID()) or 0 end)
+    return id > 0
+end
+
+function runtime.checkPullerIdleEmail()
+    if not ctrl.running or ctrl.mode ~= 'Puller' or ctrl.email_when_stuck ~= true then
+        runtime.pullerIdleEmail = nil
+        return
+    end
+    -- Combat ends the idle instance; start a fresh timer after combat.
+    if isCombat() then
+        runtime.pullerIdleEmail = nil
+        return
+    end
+    local x, y, z = tonumber(mq.TLO.Me.X()), tonumber(mq.TLO.Me.Y()), tonumber(mq.TLO.Me.Z())
+    if not x or not y or not z then runtime.pullerIdleEmail = nil; return end
+    local now = os.time()
+    local state = runtime.pullerIdleEmail
+    if not state or now < state.since or (x-state.x)^2 + (y-state.y)^2 + (z-state.z)^2 >= 1 then
+        runtime.pullerIdleEmail = {x=x, y=y, z=z, since=now, sent=false}
+        return
+    end
+    if not state.sent and now - state.since >= 600 then
+        local name = mq.TLO.Me.CleanName()
+        if not name or name == '' then return end
+        state.sent = true
+        mq.cmdf('/email send "Stuck" "%s is stuck"', name)
+        print('[Triune] Puller stationary for 10 minutes; stuck email requested.')
+    end
+end
+
+-- Native push buttons: capture real mouse edges in the ImGui frame callback.
+function runtime.groupForegroundMouse()
+    if not triuneInGame() or not mq.TLO.MacroQuest.Foreground() then
+        runtime.groupForegroundPress = nil
+        return
+    end
+    local w = mq.TLO.Window('GroupWindow')
+    if not w() or not w.Open() then
+        runtime.groupForegroundPress = nil
+        return
+    end
+    if not ImGui.IsMouseClicked(0) and not ImGui.IsMouseReleased(0) then return end
+    local pos = ImGui.GetMousePosVec()
+    local wx, wy = tonumber(w.X()), tonumber(w.Y())
+    if not wx or not wy then return end
+    local hit, name
+    for slot = 1, 5 do
+        local button = w.Child('GW_Foreground' .. slot)
+        if button() then
+            local x, y = tonumber(button.X()), tonumber(button.Y())
+            local width, height = tonumber(button.Width()), tonumber(button.Height())
+            if x and y and width and height then
+                -- Custom XML controls use coordinates relative to GroupWindow.
+                x, y = wx + x, wy + y
+                -- Allow for native button borders and small coordinate differences.
+                -- FG rows are 32 pixels apart, so a 3-pixel margin does not overlap.
+                local padding = 3
+                if pos.x >= x - padding and pos.x < x + width + padding
+                    and pos.y >= y - padding and pos.y < y + height + padding then
+                    hit, name = slot, mq.TLO.Group.Member(slot).Name()
+                    break
+                end
+            end
+        end
+    end
+    if ImGui.IsMouseClicked(0) then
+        runtime.groupForegroundPress = hit and name and {slot = hit, name = name} or nil
+    end
+    if ImGui.IsMouseReleased(0) then
+        local press = runtime.groupForegroundPress
+        runtime.groupForegroundPress = nil
+        if press and hit == press.slot and name == press.name and name:match('^%a[%w_]*$') and name ~= 'NULL' then
+            runtime.groupForegroundPending = {slot = hit, name = name, due = mq.gettime() + 100}
+        end
+    end
+end
+
+mq.imgui.init('TriuneGroupForeground', runtime.groupForegroundMouse)
+
+function runtime.groupForegroundTick()
+    local pending = runtime.groupForegroundPending
+    if not pending or mq.gettime() < pending.due then return end
+    runtime.groupForegroundPending = nil
+    if not mq.TLO.MacroQuest.Foreground() then return end
+    if mq.TLO.Group.Member(pending.slot).Name() ~= pending.name then return end
+    print(string.format('[Triune FG] %s slot %d -> %s', mq.TLO.Me.CleanName(), pending.slot, pending.name))
+    mq.cmdf('/bct %s //foreground', pending.name)
+end
+
 local function runMainLoop()
+    -- Start after character/zone initialization so startup mode restoration and
+    -- the initial zone scan cannot undo the START state.
+    local startupAutoStartPending = true
     ensureLuaTurbo()
+    local outsideGame = false
     while open do
+        if not triuneInGame() then
+            runtime.pullerIdleEmail = nil
+            runtime.groupForegroundPress = nil
+            runtime.groupForegroundPending = nil
+            if not outsideGame then
+                outsideGame = true
+                -- Only change script state. Do not issue /attack, /pet, /nav,
+                -- or other in-game commands at character select.
+                if ctrl then ctrl.running = false end
+                runtime.wasRunning = false
+                runtime.pullerPCTargetHold = nil
+                startupAutoStartPending = true
+                print('\ay[Triune]\ax Out of game: automation suspended.')
+            end
+            mq.delay(500)
+        else
+            if outsideGame then
+                outsideGame = false
+                -- Reinitialize character and zone state after returning.
+                myName = nil
+                runtime.lastZoneShort = nil
+                runtime.waypointsZone = nil
+                print('\ag[Triune]\ax Back in game: resuming normal initialization.')
+            end
         tlog.tick()
         -- per-pass cache key for memoized resolvers (maTargetId, maPcId,
         -- boxPeersInZone, the XTarget snapshot); UI frames between passes
@@ -26649,6 +28470,8 @@ local function runMainLoop()
         local passT0 = os.clock()
         local evT0 = passT0
         runtime.loopStep('doevents', mq.doevents)
+        runtime.loopStep('group foreground buttons', runtime.groupForegroundTick)
+        runtime.checkMezLandedAnnouncements()
         runtime.doeventsMs = (os.clock() - evT0) * 1000
         runtime.loopStep('character change', function()
         local nm = mq.TLO.Me.CleanName()
@@ -26662,6 +28485,7 @@ local function runMainLoop()
             myName = nm
             runtime.loadAll()
             runtime.onCharacterChanged()
+            startupAutoStartPending = true -- loadAll resets running on character changes
             runtime.waypointsZone = nil -- new ctrl: reload this zone's route below
             if runtime.pluginManager and runtime.pluginManager.restartAll then
                 runtime.pluginManager.restartAll() -- ctrl was replaced: re-seed plugin defaults + flags
@@ -26701,6 +28525,17 @@ local function runMainLoop()
             end
         end
         end)
+        -- Apply saved Manual/Assist mode after the initial zone and character
+        -- change handlers. In particular, Assist Chase must start exactly as
+        -- if the START button was clicked. Puller remains paused.
+        if startupAutoStartPending then
+            startupAutoStartPending = false
+            if ctrl and not ctrl.running and (ctrl.mode == 'Manual' or ctrl.mode == 'Assist') then
+                UI.startEngine()
+                print(string.format('\ag[Triune]\ax Auto-started %s%s.',
+                    tostring(ctrl.mode), ctrl.mode == 'Assist' and (' (' .. tostring(ctrl.submode) .. ')') or ''))
+            end
+        end
         if reDetectRequested then
             reDetectRequested = false
             local detected = detectClasses(true) -- safe here -- main loop coroutine can yield/delay
@@ -26718,10 +28553,48 @@ local function runMainLoop()
                 runtime.applyFov()
             end
         end
+        runtime.loopStep('trackPullerPCTarget', runtime.trackPullerPCTarget)
+        -- Enforce Backline's no-melee rule even on passes that skip combatTick.
+        -- Keep verified bow attacks running, but clear stale melee attack state.
+        if ctrl.running and ctrl.mode == 'Assist' and (ctrl.submode == 'Backline' or ctrl.submode == 'Healer')
+            and mq.TLO.Me.Combat() and
+            (ctrl.combat_style ~= 'Ranged' or runtime.serverAttackMode ~= 'Ranged'
+             or runtime.serverAttackModeAssumed) then
+            mq.cmd('/attack off')
+        end
         if runtime.pluginManager and runtime.pluginManager.tick then
             local pmT0 = os.clock()
             runtime.pluginManager.tick()
             runtime.pluginTickMs = (os.clock() - pmT0) * 1000
+        end
+        -- Run the pet/buff recovery pass after EVERY combat encounter, whether
+        -- the character is patrolling waypoints, pulling, camping or stationary.
+        -- Do not tie this trigger to waypoint arrival or waypoint advancement.
+        -- Require both combat to have ended and the remaining engaged mobs to
+        -- be gone; wait briefly so target switches do not start buff casting.
+        do
+            local inCombatNow = isCombat() or
+                (runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat()) or false
+            if inCombatNow then
+                runtime.buffWasInCombat = true
+                runtime.buffCombatEndedAt = nil
+                runtime.postCombatBuff = nil
+            elseif runtime.buffWasInCombat then
+                local now = os.clock()
+                runtime.buffCombatEndedAt = runtime.buffCombatEndedAt or now
+                if now - runtime.buffCombatEndedAt >= 0.5 then
+                    runtime.buffWasInCombat = false
+                    runtime.buffCombatEndedAt = nil
+                    runtime.petClassCache = nil
+                    petState.cachedPetBuffs = {}
+                    runtime.lastTick = 0
+                    -- Immediately stop any route movement before the normal
+                    -- combat tick can issue another /nav command.
+                    if ctrl.running then
+                        runtime.postCombatBuff = { started = now, lastCast = now, stopped = false }
+                    end
+                end
+            end
         end
         -- drain one queued spell-mem per pass, out of combat, while stationary, and while not casting
         local memmed = false
@@ -26743,7 +28616,28 @@ local function runMainLoop()
                 memmed = true
             end
         end
-        if ctrl.running and not memmed and (os.clock() - runtime.lastTick) > 0.4 then
+        if runtime.buffPullHoldTick then runtime.buffPullHoldTick() end
+        -- Give post-combat buffing priority over waypoint patrol movement.
+        -- The regular combatTick would otherwise immediately resume /nav.
+        local postBuffActive = runtime.rebuffApproachTick()
+        if not ctrl.running and runtime.manualRebuff then runtime.finishManualRebuff() end
+        if not postBuffActive and ctrl.running and not memmed and runtime.manualRebuff then
+            local ok, active = pcall(runtime.manualRebuffTick)
+            if ok then postBuffActive = active else
+                runtime.finishManualRebuff()
+                print("[Triune] Rebuff Now failed: " .. tostring(active))
+            end
+        end
+        if not postBuffActive and ctrl.running and not memmed and runtime.postCombatBuff then
+            local ok, active = pcall(runtime.postCombatBuffTick)
+            if ok then
+                postBuffActive = active
+            else
+                runtime.postCombatBuff = nil
+                print('\ar[Triune error]\ax Post-combat buff pass failed: ' .. tostring(active))
+            end
+        end
+        if ctrl.running and not memmed and not postBuffActive and (os.clock() - runtime.lastTick) > 0.4 then
             local ctT0 = os.clock()
             local ok, err = pcall(combatTick)
             local ctMs = (os.clock() - ctT0) * 1000
@@ -26768,6 +28662,8 @@ local function runMainLoop()
                 if runtime.fullStop then runtime.fullStop() end
             end
         end
+
+        runtime.loopStep('puller idle email', runtime.checkPullerIdleEmail)
 
         -- Housekeeping once a minute: the unreachable-target and cached pet
         -- buff tables were only ever trimmed when a specific id was queried
@@ -26822,6 +28718,7 @@ local function runMainLoop()
         if passMs > (runtime.loopPassMaxMs or 0) then runtime.loopPassMaxMs = passMs end
 
         mq.delay(memmed and 200 or 150)
+        end -- in-game only
     end
 end
 
@@ -26836,6 +28733,40 @@ function runtime.onMainLoopError(err)
     if runtime.fullStop then pcall(runtime.fullStop) end
     return runtime.lastCrash
 end
+-- MQ2Labels custom Group Window data, backed by existing BoxNet heartbeats.
+function runtime.groupWindowLabel(index)
+    local slot, field = tostring(index or ''):match('^(%d+),(%a+)$')
+    slot = tonumber(slot)
+    if not slot or slot < 1 or slot > 5 or not triuneInGame() then return 'string', '' end
+    local ok, value = pcall(function()
+        local member = mq.TLO.Group.Member(slot)
+        local name = member.Name()
+        if not name or name == '' or name == 'NULL' then return '' end
+        local bn = runtime.boxnetApi()
+        local peer = bn and bn.peerFresh(name, 5)
+        local hb = peer and peer.hb
+        if field == 'Info' then
+            local spawn = member.Spawn
+            local level = tonumber(spawn.Level()) or (hb and tonumber(hb.level))
+            local distance = tonumber(spawn.Distance())
+            return string.format('Lv %s  %s', level and tostring(level) or '?', distance and string.format('%.0f ft', distance) or '? ft')
+        elseif field == 'Status' then
+            if not hb then return 'Triune: unknown' end
+            if not hb.running then return 'Paused' end
+            return tostring(hb.mode or 'Running') .. ((hb.submode and hb.submode ~= '') and (' ' .. hb.submode) or '')
+        elseif field == 'Casting' then
+            if not hb then return 'Cast: unknown' end
+            return hb.casting and hb.casting ~= '' and hb.casting ~= 'NULL' and tostring(hb.casting) or 'Not casting'
+        end
+        return ''
+    end)
+    return 'string', ok and value or ''
+end
+if mq.AddTopLevelObject then
+    local ok, err = pcall(mq.AddTopLevelObject, 'TriuneGroup', runtime.groupWindowLabel)
+    if not ok then print('[Triune] Group Window TLO registration failed: ' .. tostring(err)) end
+end
+
 if not xpcall(runMainLoop, runtime.onMainLoopError) then error(runtime.lastCrash, 0) end
 runtime.finishGroupCureProbe()
 if runtime.fullStop then pcall(runtime.fullStop) end -- attack / nav / stick were left running on window close
