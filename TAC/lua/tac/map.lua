@@ -241,6 +241,7 @@ local state = {
 local cfg = {
     -- Map Viewport Settings
     followPlayer        = true,
+    followHotkey        = false, -- Shift+F toggles Follow (needs MQ2CustomBinds); off by default
     showLabels          = true,
     showGrid            = true,
     showNPCs            = true,
@@ -282,6 +283,27 @@ local cfg = {
     playerNodeRadius    = 6.0,
     labelFontSize       = 12,
 }
+
+-- Shift+F hotkey for Follow. Off by default (Map settings -> "Shift+F toggles
+-- Follow"), because it takes over any Shift+F bind the player already has.
+-- CustomBinds is required for global key combinations: register a named bind,
+-- map its down action to the Lua slash command, then bind the key.
+local followHotkeyApplied = false
+local function applyFollowHotkey()
+    if cfg.followHotkey == followHotkeyApplied then return end
+    pcall(function()
+        if cfg.followHotkey then
+            mq.cmd('/plugin mq2custombinds')
+            mq.cmd('/custombind add triunemapfollow')
+            mq.cmd('/custombind set triunemapfollow /triunemapfollow')
+            mq.cmd('/bind triunemapfollow shift+f')
+        else
+            mq.cmd('/custombind delete triunemapfollow')
+        end
+    end)
+    followHotkeyApplied = cfg.followHotkey == true
+end
+
 
 local viewport = {
     centerEqX           = 0,
@@ -444,6 +466,7 @@ local function saveConfig(silent)
         -- Viewport & Zoom
         zoom                = viewport.zoom,
         followPlayer        = cfg.followPlayer,
+        followHotkey        = cfg.followHotkey,
 
         -- Display & Layer Toggles
         showLabels          = cfg.showLabels,
@@ -533,6 +556,7 @@ local function loadConfig()
             viewport.zoom = math.max(viewport.minZoom, math.min(viewport.maxZoom, zVal))
         end
         if cData.followPlayer ~= nil then cfg.followPlayer = (cData.followPlayer == true) end
+        if cData.followHotkey ~= nil then cfg.followHotkey = (cData.followHotkey == true) end
 
         if cData.showLabels ~= nil then cfg.showLabels = (cData.showLabels == true) end
         if cData.showGrid ~= nil then cfg.showGrid = (cData.showGrid == true) end
@@ -4432,6 +4456,12 @@ local function DrawSettingsTab()
     ImGui.TextColored(0.3, 0.8, 1.0, 1.0, 'Entity & Visual Options')
     ImGui.Separator()
 
+    local fh, cfh = ImGui.Checkbox('Shift+F toggles Follow##FollowHotkeyCheck', cfg.followHotkey == true)
+    if cfh then cfg.followHotkey = fh; applyFollowHotkey(); state.dirtySettings = true; state.dirtySettingsTime = mq.gettime() end
+    if ImGui.IsItemHovered() then
+        ImGui.SetTooltip('Bind Shift+F to toggle map Follow (loads MQ2CustomBinds). This replaces any Shift+F bind you already have. /triunemapfollow works either way.')
+    end
+
     local sn, csn = ImGui.Checkbox('Show NPCs on Map##ShowNPCCheck', cfg.showNPCs)
     if csn then cfg.showNPCs = sn; state.dirtySettings = true; state.dirtySettingsTime = mq.gettime() end
     ImGui.SameLine()
@@ -4727,6 +4757,7 @@ local function initialize()
     -- Config first: the saved custom base path decides where scanMapFolders
     -- looks, and the saved folder name is applied once the scan has run.
     loadConfig()
+    applyFollowHotkey()
     scanMapFolders()
     applySavedMapFolder()
     scanMapFiles()
@@ -4927,14 +4958,6 @@ function plugin.onInit(coreApi)
     cachedCharKey = nil
     pcall(function() mq.unbind('/triunemapfollow') end)
     mq.bind('/triunemapfollow', toggleMapFollow)
-    -- CustomBinds is required for global key combinations. Register a named
-    -- bind, then map its down action to the Lua slash command.
-    pcall(function()
-        mq.cmd('/plugin mq2custombinds')
-        mq.cmd('/custombind add triunemapfollow')
-        mq.cmd('/custombind set triunemapfollow /triunemapfollow')
-        mq.cmd('/bind triunemapfollow shift+f')
-    end)
     if ctrl and ctrl.show_map == nil then ctrl.show_map = false end
     -- Map files / atlas are loaded lazily the first time the window opens so
     -- the core start-up is not delayed by scanning the maps folder.
