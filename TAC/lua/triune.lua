@@ -233,6 +233,7 @@ local function sanitizeModeConfig(c)
     if c.auto_group_rez == nil then c.auto_group_rez = false end
     if c.auto_inventory_cursor == nil then c.auto_inventory_cursor = true end
     if c.auto_start_on_load == nil then c.auto_start_on_load = false end
+    if c.plugin_buttons_row == nil then c.plugin_buttons_row = false end
     if c.request_puller_pause_rebuffs == nil then c.request_puller_pause_rebuffs = false end
     for _, opt in ipairs(NEWER_BEHAVIOR_OPTIONS or {}) do
         if c[opt.key] == nil then c[opt.key] = false end
@@ -396,6 +397,7 @@ local function defaultCtrl()
         auto_group_rez       = false,
         auto_inventory_cursor = true,
         auto_start_on_load   = false,
+        plugin_buttons_row   = false,
         request_puller_pause_rebuffs = false,
         buffs_downtime_only = false,
         hot_refresh_early = false,
@@ -9076,6 +9078,57 @@ function runtime.initPluginManager()
         return drawn
     end
 
+    -- Hamburger menu version of the header buttons: one button that opens a
+    -- list of every enabled plugin window (ticked while open) and the
+    -- standalone scripts (ticked while running). Settings -> Plugins ->
+    -- "Plugin buttons as a row" brings back the button row instead.
+    local hamburgerLabel
+    function pm.drawHeaderMenu(idSuffix)
+        if not hamburgerLabel then
+            hamburgerLabel = 'Plugins'
+            local ok, Icons = pcall(require, 'mq.Icons')
+            if ok and type(Icons) == 'table' and type(Icons.FA_BARS) == 'string' then
+                hamburgerLabel = Icons.FA_BARS .. ' Plugins'
+            end
+        end
+        local popupId = 'tacPluginMenu' .. tostring(idSuffix or '')
+        if ImGui.Button(hamburgerLabel .. '##hdrMenu' .. tostring(idSuffix or '')) then
+            ImGui.OpenPopup(popupId)
+        end
+        if ImGui.IsItemHovered() then
+            ImGui.SetTooltip('Plugin windows and scripts. Click one to open or close it.')
+        end
+        if not ImGui.BeginPopup(popupId) then return 1 end
+        local nowHm = os.clock()
+        local hm = pm.headerMenuCache
+        if not hm or (nowHm - hm.at) >= 1.0 then
+            hm = { at = nowHm, entries = pm.windowPlugins(false), scripts = pm.headerScripts() }
+            pm.headerMenuCache = hm
+        end
+        local function item(label, id, selected)
+            local a, b = ImGui.MenuItem(label .. id, nil, selected)
+            if b ~= nil then return b == true end
+            return a == true and not selected
+        end
+        if #hm.entries == 0 and #hm.scripts == 0 then
+            ImGui.TextDisabled('No plugin windows enabled (Settings -> Plugins).')
+        end
+        for _, e in ipairs(hm.entries) do
+            local label = tostring(e.window.label or e.id)
+            if item(label, '##hmPlg_' .. e.id, pm.isWindowOpen(e.id)) then pm.toggleWindow(e.id) end
+            if ImGui.IsItemHovered() and e.window.tooltip then ImGui.SetTooltip('%s', tostring(e.window.tooltip)) end
+        end
+        if #hm.scripts > 0 then
+            if #hm.entries > 0 then ImGui.Separator() end
+            for _, sc in ipairs(hm.scripts) do
+                local running = pm.isScriptRunning(sc)
+                if item(pm.scriptButtonLabel(sc), '##hmScr_' .. tostring(sc.file), running) then pm.toggleScript(sc) end
+            end
+        end
+        ImGui.EndPopup()
+        return 1
+    end
+
     function pm.collectSettings()
         if not ctrl.plugins then ctrl.plugins = {} end
         for _, id in ipairs(pm.pluginOrder) do
@@ -9107,6 +9160,15 @@ function UI.drawPluginsTab()
     local pm = runtime.pluginManager
     if not pm then return end
 
+    local rowOn = ctrl.plugin_buttons_row == true
+    local rowNew = ImGui.Checkbox('Plugin buttons as a row##pluginButtonsRow', rowOn)
+    if rowNew ~= rowOn then
+        ctrl.plugin_buttons_row = rowNew
+        runtime.saveLoadout(true)
+    end
+    if ImGui.IsItemHovered() then
+        ImGui.SetTooltip('%s', 'Off: the main and compact windows show one Plugins menu button listing every plugin window and script.' .. string.char(10) .. 'On: the older row of buttons, one per plugin picked below.')
+    end
     -- Toolbar: title, folder, actions and counts on one line.
     ImGui.TextColored(GOLD[1], GOLD[2], GOLD[3], GOLD[4], 'Plugins')
     ImGui.SameLine()
@@ -9687,7 +9749,13 @@ function UI.drawHeaderBar()
         -- manager keeps rows to 8 buttons (pm.HEADER_BUTTONS_PER_ROW). An
         -- error here would abort the whole ImGui frame ("Missing End()"), so
         -- it is contained and reported once instead.
-        local ok, drawn = pcall(pm.drawHeaderButtons, 1)
+        local ok, drawn
+        if ctrl.plugin_buttons_row == true then
+            ok, drawn = pcall(pm.drawHeaderButtons, 1)
+        else
+            ImGui.SameLine()
+            ok, drawn = pcall(pm.drawHeaderMenu, 'Main')
+        end
         if not ok then
             if runtime.lastHeaderButtonErr ~= tostring(drawn) then
                 runtime.lastHeaderButtonErr = tostring(drawn)
@@ -16686,7 +16754,12 @@ function UI.drawMiniButtons()
     local pm = runtime.pluginManager
     if not (pm and type(pm.drawHeaderButtons) == 'function') then return end
     ImGui.PushStyleVar(ImGuiStyleVar.FramePadding, 5, 2)
-    local ok, drawn = pcall(pm.drawHeaderButtons, 0)
+    local ok, drawn
+    if ctrl.plugin_buttons_row == true then
+        ok, drawn = pcall(pm.drawHeaderButtons, 0)
+    else
+        ok, drawn = pcall(pm.drawHeaderMenu, 'Mini')
+    end
     ImGui.PopStyleVar()
     if not ok then
         if runtime.lastHeaderButtonErr ~= tostring(drawn) then

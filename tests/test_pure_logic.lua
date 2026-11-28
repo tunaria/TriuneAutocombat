@@ -4473,7 +4473,7 @@ do
         isHostileTarget = isHostile, isTargetRequiredSpell = isTargetRequiredSpellReal,
     })
     local setTarget = loadFunc(src, 'setTarget', {
-        mq = retentionMq, getActiveTargetRequiredCastingId = getActiveTargetRequiredCastingId, isHostileTarget = isHostile, combatLockedTargetId = function() return 0 end, ctrl = { mode = 'Manual' },
+        mq = retentionMq, getActiveTargetRequiredCastingId = getActiveTargetRequiredCastingId, isHostileTarget = isHostile, combatLockedTargetId = function() return 0 end, ctrl = { mode = 'Manual' }, combatLockedTargetId = function() return 0 end, ctrl = { mode = 'Manual' },
     })
     local clearTarget = loadFunc(src, 'clearTarget', { mq = retentionMq, getActiveTargetRequiredCastingId = getActiveTargetRequiredCastingId })
     -- checkAggroSwitch: the cast gate is its first check; forcedTargetId is the
@@ -4969,6 +4969,12 @@ do
     env.isMaintainableHoT = real('isMaintainableHoT')
     env.songRemainingSeconds = real('songRemainingSeconds')
     env.buffWaitNow = real('buffWaitNow')
+    -- Local helpers added in PR #5
+    env.faceFastPrefix = real('faceFastPrefix')
+    env.hasNamedSong = real('hasNamedSong')
+    env.isMaintainableHoT = real('isMaintainableHoT')
+    env.songRemainingSeconds = real('songRemainingSeconds')
+    env.buffWaitNow = real('buffWaitNow')
     local matchSpellNames = real('isGemMatching')
     env.isGemMatching = function(slotOrName, name)
         if type(slotOrName) == 'string' then return matchSpellNames(slotOrName, name) end
@@ -5031,6 +5037,50 @@ do
     runtime.checkStuck, runtime.checkCombatStall, runtime.checkGemMemSync, runtime.decayZoneHazards = noop, noop, noop, noop
     runtime.wpBeginTick = noop
     runtime.forcedTargetId = no
+    -- Runtime functions added in PR #5, loaded for real like the rest of this suite
+    runtime.aaDisplayClasses = real('aaDisplayClasses')
+    runtime.aaDisplayData = real('aaDisplayData')
+    runtime.announceBCA = real('announceBCA')
+    runtime.buffPullHoldNote = real('buffPullHoldNote')
+    runtime.buffPullHoldRequested = real('buffPullHoldRequested')
+    runtime.buffPullHoldTick = real('buffPullHoldTick')
+    runtime.checkMezLandedAnnouncements = real('checkMezLandedAnnouncements')
+    runtime.checkPullerIdleEmail = real('checkPullerIdleEmail')
+    runtime.combatLockedTargetId = real('combatLockedTargetId')
+    runtime.effectMatches = real('effectMatches')
+    runtime.finishManualRebuff = real('finishManualRebuff')
+    runtime.fireworkAA = real('fireworkAA')
+    runtime.firstCombatXtargetId = real('firstCombatXtargetId')
+    runtime.groupForegroundMouse = real('groupForegroundMouse')
+    runtime.groupForegroundTick = real('groupForegroundTick')
+    runtime.groupWindowLabel = real('groupWindowLabel')
+    runtime.hasSuppressionField = real('hasSuppressionField')
+    runtime.isMezSpell = real('isMezSpell')
+    runtime.isPendingMez = real('isPendingMez')
+    runtime.manualRebuffTick = real('manualRebuffTick')
+    runtime.mtPcId = real('mtPcId')
+    runtime.noteMezAttempt = real('noteMezAttempt')
+    runtime.noteMezResult = real('noteMezResult')
+    runtime.npcHasMezEffect = real('npcHasMezEffect')
+    runtime.pausedManualPetAssist = real('pausedManualPetAssist')
+    runtime.postCombatBuffTick = real('postCombatBuffTick')
+    runtime.prepareRebuffApproach = real('prepareRebuffApproach')
+    runtime.queueMezLandedAnnouncement = real('queueMezLandedAnnouncement')
+    runtime.rebuffApproachReady = real('rebuffApproachReady')
+    runtime.rebuffApproachTick = real('rebuffApproachTick')
+    runtime.rebuffSuppressed = real('rebuffSuppressed')
+    runtime.requestManualRebuff = real('requestManualRebuff')
+    runtime.resolveGroupPetTargetId = real('resolveGroupPetTargetId')
+    runtime.singleConditionMet = real('singleConditionMet')
+    runtime.songWindowEffect = real('songWindowEffect')
+    runtime.stickCommand = real('stickCommand')
+    runtime.switchToMainAssistTarget = real('switchToMainAssistTarget')
+    runtime.syncMQ2PetsAssignments = real('syncMQ2PetsAssignments')
+    runtime.traceMoveStop = real('traceMoveStop')
+    runtime.trackPullerPCTarget = real('trackPullerPCTarget')
+    runtime.wpClearWaitActive = real('wpClearWaitActive')
+    runtime.wpQueueClearWait = real('wpQueueClearWait')
+    runtime.boxPeersInZone = real('boxPeersInZone')
     -- Runtime functions added in PR #5, loaded for real like the rest of this suite
     runtime.aaDisplayClasses = real('aaDisplayClasses')
     runtime.aaDisplayData = real('aaDisplayData')
@@ -16371,7 +16421,8 @@ end)()
     S.clickLabel = nil
     assert_eq(S.resets, 1, 'Suite 100: tracker - Reset restarts the session')
 
-    -- 9. Plugin buttons from the manager, warnings, Full / Menu
+    -- 9. Plugin buttons from the manager (the button row option), warnings, Full / Menu
+    ctrl.plugin_buttons_row = true
     draw()
     assert_eq(S.hdrBtnArg, 0, 'Suite 100: plugin buttons drawn by pm.drawHeaderButtons from an empty row')
     S.hdrBtnCount = 0
@@ -22797,6 +22848,13 @@ do
     end
     assert_eq(lockFn(false)(), 0, 'Suite 121: combat_target_lock off -> no lock')
     assert_eq(lockFn(true)(), 77, 'Suite 121: combat_target_lock on -> locks the live target')
+
+    -- Plugins menu replaces the header button row unless the player picks the row
+    assert_eq(dc.plugin_buttons_row, false, 'Suite 121: plugin buttons show as a menu by default')
+    assert_true(src:find('function pm.drawHeaderMenu(idSuffix)', 1, true) ~= nil, 'Suite 121: plugin manager has the menu')
+    assert_eq(select(2, src:gsub("pcall%(pm%.drawHeaderMenu, '[MainMi]+'%)", '')), 2,
+        'Suite 121: main and compact windows both use the menu unless the row is picked')
+    assert_true(src:find("Plugin buttons as a row##pluginButtonsRow", 1, true) ~= nil, 'Suite 121: Settings -> Plugins has the row option')
 end
 
 print(string.format('\n=== Results: %d passed, %d failed ===', pass, fail))
