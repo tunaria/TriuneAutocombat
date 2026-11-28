@@ -8,12 +8,12 @@ Combat and targeting
 - Automatic movement stall detection and recovery.
 - Configurable /face fast nolook option.
 - Optional underwater /stick support.
-- Maintains current combat target until it dies, while allowing manual target changes.
+- Maintains current combat target until it dies, while allowing manual target changes (off by default: Settings -> Newer Behaviors -> "Keep the current enemy until it dies").
 - Assist modes follow the Main Assist's target.
 - Added /ac switchtarget to force synchronization with the Main Assist.
 - Added Main Tank selection, defaulting to Main Assist.
 - Added Assist Healer mode without automatic hostile targeting or melee.
-- Assist Backline prevents melee engagement.
+- Assist Backline prevents melee engagement (off by default: Settings -> Newer Behaviors -> "Assist Backline never melees").
 - Added lost aggro triggers.
 - Added None as an available casting target.
 - Automatically clears a friendly PC target after 60 seconds of inactivity in puller modes.
@@ -23,24 +23,24 @@ Spell casting, AAs and abilities
 - Added group members and group members' pets as casting targets.
 - Improved Lowest-HP Ally targeting.
 - Added configurable AA cast counts.
-- Improved healing-over-time spell detection and refresh handling.
-- Added support for Celestial Health refresh timing.
+- Improved healing-over-time spell detection and refresh handling (off by default: Settings -> Newer Behaviors -> "Refresh heal-over-time spells early").
+- Added support for Celestial Health refresh timing (off by default: Settings -> Newer Behaviors -> "Refresh heal-over-time spells early").
 - Improved Bard song detection using the Short Duration Buff Window.
 - Allows configured Bard songs to refresh during combat and movement.
 - Bypasses incorrect reagent checks for Bard songs.
 - Added Summon Fireworks support.
 Buff management
 - Prevents missing-buff recasts when the caster or recipient has Suppression Field.
-- Improved out-of-combat buff checks.
-- Performs missing-buff checks after combat.
+- Improved out-of-combat buff checks (off by default: Settings -> Newer Behaviors -> "Buffs only out of combat").
+- Performs missing-buff checks after combat (off by default: Settings -> Newer Behaviors -> "Rebuff after every fight before moving on").
 - Delays pet resummoning until after combat.
 - Added Rebuff Now button and /ac rebuffnow.
 - Forced rebuffing supports enabled missing-buff entries across all five action tabs.
 - Rebuff Now respects Suppression Field and paused status.
-- Added BoxNet puller pause requests during rebuffing.
-- Maintains puller pause throughout the entire rebuff sequence.
+- Added BoxNet puller pause requests during rebuffing (off by default: Settings -> "Request puller pause for rebuffs").
+- Maintains puller pause throughout the entire rebuff sequence (off by default: Settings -> "Request puller pause for rebuffs").
 - Moves toward the puller before beginning rebuffing when applicable.
-- Releases puller pause when rebuffing completes.
+- Releases puller pause when rebuffing completes (off by default: Settings -> "Request puller pause for rebuffs").
 - Added puller pause requests during assist-mode meditation breaks.
 Pet management
 - Improved multiclass pet handling.
@@ -52,18 +52,18 @@ Pet management
 - Includes individual pets in group DPS statistics and compact DPS display.
 Mez and crowd control
 - Excludes the Main Assist's target from automatic mez selection.
-- Prioritizes the highest-HP eligible additional enemy.
+- Prioritizes the highest-HP eligible additional enemy (off by default: Settings -> Newer Behaviors -> "Mez the highest-HP add first").
 - Detects mez-immune enemies.
 - Improved mez spell identification using spell effects.
 - Prevents duplicate mez attempts while a cast is pending.
-- Announces successful mez casts through EQBC.
+- Announces successful mez casts through EQBC (off by default: "/bc Announcements" or /ac announce).
 Pulling and navigation
 - Improved Puller Hunt and waypoint movement.
 - Added waypoint creation using target location.
 - Added waypoint renaming.
 - Added configurable waypoint delay after clearing enemies and rebuffing.
 - Preserves manually selected friendly and corpse targets outside combat.
-- Added optional email notifications when a puller remains stuck for 10 minutes outside combat.
+- Added optional email notifications when a puller remains stuck for 10 minutes outside combat (off by default: Settings -> "Email when stuck").
 - Prevents repeated stuck notifications during the same idle period.
 - Resets stuck detection upon movement, combat, zoning or mode changes.
 Map improvements
@@ -105,7 +105,7 @@ General controls and settings
 - Clears camp when switching to Assist Chase.
 - Automatically adjusts Main Assist follow settings when changing modes.
 - Added master EQBC announcements toggle.
-- Added pause and unpause announcements.
+- Added pause and unpause announcements (off by default: "/bc Announcements" or /ac announce).
 - Added configurable automatic cursor inventory management.
 - Preserves manual cursor clearing.
 - Improved settings persistence.
