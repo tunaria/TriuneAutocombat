@@ -234,6 +234,7 @@ local function sanitizeModeConfig(c)
     if c.auto_inventory_cursor == nil then c.auto_inventory_cursor = true end
     if c.auto_start_on_load == nil then c.auto_start_on_load = false end
     if c.plugin_buttons_row == nil then c.plugin_buttons_row = false end
+    if c.ui_gradient == nil then c.ui_gradient = true end
     if c.request_puller_pause_rebuffs == nil then c.request_puller_pause_rebuffs = false end
     for _, opt in ipairs(NEWER_BEHAVIOR_OPTIONS or {}) do
         if c[opt.key] == nil then c[opt.key] = false end
@@ -398,6 +399,7 @@ local function defaultCtrl()
         auto_inventory_cursor = true,
         auto_start_on_load   = false,
         plugin_buttons_row   = false,
+        ui_gradient          = true,
         request_puller_pause_rebuffs = false,
         buffs_downtime_only = false,
         hot_refresh_early = false,
@@ -9724,6 +9726,55 @@ function UI.toggleTool(scriptName, stopCmd)
     return 'started'
 end
 
+-- Animated Triune blues band behind the header and action rows of the main
+-- window. One four-corner gradient rectangle per frame (ImDrawList
+-- AddRectFilledMultiColor), so the cost is a handful of vertices. The band's
+-- height comes from the previous frame because the rows are drawn after it.
+-- Settings -> Interface -> "Animated header gradient" turns it off.
+UI.GRADIENT_DARK  = { 0.059, 0.086, 0.133 } -- theme WindowBg
+UI.GRADIENT_LIGHT = { 0.160, 0.440, 0.700 } -- theme HeaderHovered
+function UI.gradientXY(a, b)
+    if type(a) == 'number' then return a, b end
+    if a ~= nil then
+        local ok, x, y = pcall(function() return a.x, a.y end)
+        if ok then return x, y end
+    end
+    return nil, nil
+end
+function UI.drawHeaderGradient(key)
+    if ctrl.ui_gradient == false then return end
+    if not (ImGui.GetWindowDrawList and ImGui.GetCursorScreenPos and ImGui.GetColorU32 and ImVec2) then return end
+    runtime.gradientH = runtime.gradientH or {}
+    local h = runtime.gradientH[key]
+    if not h or h <= 0 then return end
+    pcall(function()
+        local dl = ImGui.GetWindowDrawList()
+        local wx = UI.gradientXY(ImGui.GetWindowPos())
+        local _, cy = UI.gradientXY(ImGui.GetCursorScreenPos())
+        local ww = ImGui.GetWindowWidth()
+        if not (dl and wx and cy and ww) then return end
+        local t = os.clock() * 0.35
+        local D, L = UI.GRADIENT_DARK, UI.GRADIENT_LIGHT
+        local function mix(f, a)
+            return ImGui.GetColorU32(D[1] + (L[1] - D[1]) * f, D[2] + (L[2] - D[2]) * f, D[3] + (L[3] - D[3]) * f, a)
+        end
+        -- The light end drifts back and forth across the band.
+        local fl = 0.5 + 0.5 * math.sin(t)
+        local fr = 0.5 + 0.5 * math.sin(t + math.pi)
+        local topA, botA = 0.55, 0.15
+        dl:AddRectFilledMultiColor(ImVec2(wx, cy - 4), ImVec2(wx + ww, cy + h),
+            mix(fl, topA), mix(fr, topA), mix(fr * 0.6, botA), mix(fl * 0.6, botA))
+    end)
+end
+function UI.measureHeaderGradient(key, startY)
+    if not startY or not ImGui.GetCursorScreenPos then return end
+    local _, y = UI.gradientXY(ImGui.GetCursorScreenPos())
+    if y then
+        runtime.gradientH = runtime.gradientH or {}
+        runtime.gradientH[key] = y - startY
+    end
+end
+
 function UI.drawHeaderBar()
     UI.updateTracker()
 
@@ -16190,6 +16241,16 @@ function UI.drawSettingsTab()
 
     -- 7. Interface, Overlays & Diagnostics
     if ImGui.CollapsingHeader('Interface, Overlays & Diagnostics', ImGuiTreeNodeFlags.DefaultOpen) then
+        local gradOn = ctrl.ui_gradient ~= false
+        local gradNew = ImGui.Checkbox('Animated header gradient##uiGradient', gradOn)
+        if gradNew ~= gradOn then
+            ctrl.ui_gradient = gradNew
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            ImGui.SetTooltip('A slowly moving Triune blues gradient behind the header of the main window.')
+        end
+
         local pauseZoneVal = ImGui.Checkbox('Pause Autocombat When Zoning', ctrl.pause_on_zone ~= false)
         if pauseZoneVal ~= (ctrl.pause_on_zone ~= false) then
             ctrl.pause_on_zone = pauseZoneVal
@@ -16964,8 +17025,12 @@ function UI.drawFullGui()
     end
     UI.postBeginWindow('main')
 
+    local gradTop = nil
+    if ImGui.GetCursorScreenPos then gradTop = select(2, UI.gradientXY(ImGui.GetCursorScreenPos())) end
+    UI.drawHeaderGradient('main')
     UI.drawHeaderBar()
     UI.drawActionControls()
+    UI.measureHeaderGradient('main', gradTop)
 
     local tabBarFlags = bit.bor(
         (ImGuiTabBarFlags and ImGuiTabBarFlags.Reorderable) or 0,

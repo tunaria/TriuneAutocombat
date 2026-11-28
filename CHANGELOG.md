@@ -95,6 +95,7 @@ Group window improvements
 - Prevents background clients from processing foreground clicks.
 - Foreground buttons remain functional while Triune is paused.
 General controls and settings
+- Animated Triune blues gradient behind the main window header (Settings -> Interface, Overlays & Diagnostics -> "Animated header gradient" turns it off).
 - The plugin button row is now one Plugins menu button listing every plugin window and script (Settings -> Plugins -> "Plugin buttons as a row" brings the row back).
 - Settings -> Newer Behaviors: twelve options, all off by default, for changes that replace an older routine (buffs only out of combat, early HoT refresh, bard song retry, /mem memorizing, combat target lock, highest-HP mez, set melee distance on large mobs, one continuous out-of-range approach, Assist Chase staying on nearby fights, rebuff after every fight, heals in gem order, Backline never melees).
 - Puller pause requests and /bc announcements (pause, unpause, zoning, casts, mezzes) are off by default.

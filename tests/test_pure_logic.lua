@@ -22855,6 +22855,30 @@ do
     assert_eq(select(2, src:gsub("pcall%(pm%.drawHeaderMenu, '[MainMi]+'%)", '')), 2,
         'Suite 121: main and compact windows both use the menu unless the row is picked')
     assert_true(src:find("Plugin buttons as a row##pluginButtonsRow", 1, true) ~= nil, 'Suite 121: Settings -> Plugins has the row option')
+
+    -- Animated header gradient: on by default, one gradient rectangle, off switch in Settings
+    assert_eq(dc.ui_gradient, true, 'Suite 121: header gradient is on by default')
+    local rects = {}
+    local gradEnv = {
+        ctrl = { ui_gradient = true }, runtime = { gradientH = { main = 60 } }, os = { clock = function() return 1 end },
+        ImVec2 = function(x, y) return { x = x, y = y } end,
+        ImGui = {
+            GetWindowDrawList = function() return { AddRectFilledMultiColor = function(_, a, b, ...) rects[#rects + 1] = { a, b, ... } end } end,
+            GetCursorScreenPos = function() return 10, 40 end, GetWindowPos = function() return 10, 20 end,
+            GetWindowWidth = function() return 800 end, GetColorU32 = function(r, g, b, a) return { r, g, b, a } end,
+        },
+        UI = { GRADIENT_DARK = { 0, 0, 0 }, GRADIENT_LIGHT = { 1, 1, 1 }, gradientXY = function(a, b) return a, b end },
+    }
+    local drawGrad = loadFunc(src:gsub('function UI%.drawHeaderGradient%(', 'local function drawHeaderGradient('), 'drawHeaderGradient', gradEnv)
+    drawGrad('main')
+    assert_eq(#rects, 1, 'Suite 121: gradient draws one rectangle')
+    assert_eq(rects[1] and rects[1][2].x, 810, 'Suite 121: gradient spans the window width')
+    assert_eq(rects[1] and rects[1][2].y, 100, 'Suite 121: gradient covers the measured header height')
+    gradEnv.ctrl.ui_gradient = false
+    drawGrad = loadFunc(src:gsub('function UI%.drawHeaderGradient%(', 'local function drawHeaderGradient('), 'drawHeaderGradient', gradEnv)
+    drawGrad('main')
+    assert_eq(#rects, 1, 'Suite 121: gradient off draws nothing')
+    assert_true(src:find("Animated header gradient##uiGradient", 1, true) ~= nil, 'Suite 121: Settings has the gradient option')
 end
 
 print(string.format('\n=== Results: %d passed, %d failed ===', pass, fail))
