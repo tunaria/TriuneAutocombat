@@ -215,6 +215,7 @@ local function sanitizeModeConfig(c)
     if c.assist_behind == nil then c.assist_behind = true end
     if c.auto_group_rez == nil then c.auto_group_rez = false end
     if c.auto_inventory_cursor == nil then c.auto_inventory_cursor = true end
+    if c.auto_start_on_load == nil then c.auto_start_on_load = false end
     if c.request_puller_pause_rebuffs == nil then c.request_puller_pause_rebuffs = true end
     if c.hunter_z_plane == nil then c.hunter_z_plane = 15 end
     if c.hunter_z == nil then c.hunter_z = 75 end
@@ -374,6 +375,7 @@ local function defaultCtrl()
         assist_behind        = true,
         auto_group_rez       = false,
         auto_inventory_cursor = true,
+        auto_start_on_load   = false,
         request_puller_pause_rebuffs = true,
         email_when_stuck = false,
         chase                = true,
@@ -15002,6 +15004,19 @@ function UI.drawSettingsTab()
         end
     end
 
+    if ImGui.CollapsingHeader('Startup', ImGuiTreeNodeFlags.DefaultOpen) then
+        local autoStart = ctrl.auto_start_on_load == true
+        local autoStartChanged = ImGui.Checkbox('Auto-start Manual / Assist on load##autoStartOnLoad', autoStart)
+        if autoStartChanged ~= autoStart then
+            ctrl.auto_start_on_load = autoStartChanged
+            runtime.saveLoadout(true)
+        end
+        if ImGui.IsItemHovered() then
+            ImGui.SetTooltip('When enabled, Triune starts running in the saved Manual or Assist mode as soon as the script loads,\n'
+                .. 'after a character switch and when you return from character select. Puller always starts paused. Off by default.')
+        end
+    end
+
     if ImGui.CollapsingHeader('Cursor Management', ImGuiTreeNodeFlags.DefaultOpen) then
         local enabled = ctrl.auto_inventory_cursor ~= false
         local changed = ImGui.Checkbox('Auto Inventory Cursor Items', enabled)
@@ -27825,7 +27840,8 @@ local function runMainLoop()
         -- if the START button was clicked. Puller remains paused.
         if startupAutoStartPending then
             startupAutoStartPending = false
-            if ctrl and not ctrl.running and (ctrl.mode == 'Manual' or ctrl.mode == 'Assist') then
+            if ctrl and ctrl.auto_start_on_load == true and not ctrl.running
+                and (ctrl.mode == 'Manual' or ctrl.mode == 'Assist') then
                 UI.startEngine()
                 print(string.format('\ag[Triune]\ax Auto-started %s%s.',
                     tostring(ctrl.mode), ctrl.mode == 'Assist' and (' (' .. tostring(ctrl.submode) .. ')') or ''))

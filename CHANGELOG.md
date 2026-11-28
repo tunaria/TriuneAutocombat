@@ -72,7 +72,7 @@ Map improvements
 - Added hover information for PCs and group members.
 - Click to target and double-click to navigate.
 - Added configurable upper and lower Z-axis display limits.
-- Added Shift+F shortcut to toggle map following.
+- Added an optional Shift+F shortcut to toggle map following (Map settings -> "Shift+F toggles Follow", off by default; it replaces any existing Shift+F bind).
 - Added independent map minimization.
 - Preserves map display preferences.
 - Added line pointing to current target when selected, not just on navigation.
@@ -95,7 +95,7 @@ Group window improvements
 - Prevents background clients from processing foreground clicks.
 - Foreground buttons remain functional while Triune is paused.
 General controls and settings
-- Automatically starts Manual and Assist modes when the script launches.
+- Optional auto-start of Manual and Assist modes when the script launches (Settings -> Startup, off by default; Puller always starts paused).
 - Pauses script processing when not in game.
 - Automatically sets camp when switching to Assist Camp.
 - Clears camp when switching to Assist Chase.
