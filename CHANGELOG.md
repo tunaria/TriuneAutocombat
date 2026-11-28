@@ -95,6 +95,8 @@ Group window improvements
 - Prevents background clients from processing foreground clicks.
 - Foreground buttons remain functional while Triune is paused.
 General controls and settings
+- Settings -> Newer Behaviors: twelve options, all off by default, for changes that replace an older routine (buffs only out of combat, early HoT refresh, bard song retry, /mem memorizing, combat target lock, highest-HP mez, set melee distance on large mobs, one continuous out-of-range approach, Assist Chase staying on nearby fights, rebuff after every fight, heals in gem order, Backline never melees).
+- Puller pause requests and /bc announcements (pause, unpause, zoning, casts, mezzes) are off by default.
 - Optional auto-start of Manual and Assist modes when the script launches (Settings -> Startup, off by default; Puller always starts paused).
 - Pauses script processing when not in game.
 - Automatically sets camp when switching to Assist Camp.
