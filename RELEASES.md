@@ -4,6 +4,15 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 3.6.1
+
+Fix for 3.6 on older MacroQuest builds.
+
+- **Crash on click fixed:** on older MacroQuest builds, the first mouse click with the group
+  window open ended the script ("attempt to call field 'X'"). The script now keeps running;
+  on those builds the group window FG buttons turn themselves off and say so once in chat.
+- **Changelog:** entries that are off by default now say where to turn them on.
+
 ## 3.6
 
 Healer and Backline modes, two-part triggers, Rebuff Now, map and group window upgrades,
