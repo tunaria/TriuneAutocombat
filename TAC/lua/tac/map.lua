@@ -23,7 +23,7 @@
 local plugin = {
     id                 = 'map',
     name               = 'Map & NPC Tracker',
-    version            = '1.31',
+    version            = '1.2.0',
     author             = 'Triune',
     description        = '2D in-game map with NPC tracking, click-to-move, Norrath zone atlas, and Triune camp / waypoint overlays.',
     defaultEnabled     = true,
@@ -39,7 +39,7 @@ local plugin = {
 local core = nil  ---@type table
 local ctrl, ImGui, mq = nil, nil, nil  ---@type table, table, table
 
-local VERSION = '1.32'
+local VERSION = '1.1'
 
 local function refresh()
     ctrl = core.ctrl
@@ -241,12 +241,10 @@ local state = {
 local cfg = {
     -- Map Viewport Settings
     followPlayer        = true,
-    followHotkey        = false, -- Shift+F toggles Follow (needs MQ2CustomBinds); off by default
     showLabels          = true,
     showGrid            = true,
     showNPCs            = true,
     showPCs             = true,
-    showPCNames         = true,
     showGroup           = true,
     showRaid            = true,
     showPets            = false,
@@ -272,9 +270,7 @@ local cfg = {
     -- Z-Height Filtering (Smart Auto-Z / Multi-floor Dungeons)
     zFilterMode         = 1, -- 1: Auto-Z (Smart Floor Isolation), 2: Manual Window, 3: Disabled
     zDepthFading        = true, -- Smooth alpha depth fading on stairs/ramps
-    zFilterRange        = 45, -- legacy symmetric range
-    zFilterBelow        = 45,
-    zFilterAbove        = 45,
+    zFilterRange        = 45, -- +/- yards in Manual Mode
 
     -- Visual Display Scaling & Contrast
     boostDarkLines      = true, -- Auto-brighten black/dark map lines & labels for high contrast on dark backgrounds
@@ -283,27 +279,6 @@ local cfg = {
     playerNodeRadius    = 6.0,
     labelFontSize       = 12,
 }
-
--- Shift+F hotkey for Follow. Off by default (Map settings -> "Shift+F toggles
--- Follow"), because it takes over any Shift+F bind the player already has.
--- CustomBinds is required for global key combinations: register a named bind,
--- map its down action to the Lua slash command, then bind the key.
-local followHotkeyApplied = false
-local function applyFollowHotkey()
-    if cfg.followHotkey == followHotkeyApplied then return end
-    pcall(function()
-        if cfg.followHotkey then
-            mq.cmd('/plugin mq2custombinds')
-            mq.cmd('/custombind add triunemapfollow')
-            mq.cmd('/custombind set triunemapfollow /triunemapfollow')
-            mq.cmd('/bind triunemapfollow shift+f')
-        else
-            mq.cmd('/custombind delete triunemapfollow')
-        end
-    end)
-    followHotkeyApplied = cfg.followHotkey == true
-end
-
 
 local viewport = {
     centerEqX           = 0,
@@ -335,7 +310,6 @@ local mapData = {
 
 local spawns = {
     allNPCs             = {},
-    allPCs              = {},
     filteredNPCs        = {},
     groupMembers        = {},
     totalCount          = 0,
@@ -466,14 +440,12 @@ local function saveConfig(silent)
         -- Viewport & Zoom
         zoom                = viewport.zoom,
         followPlayer        = cfg.followPlayer,
-        followHotkey        = cfg.followHotkey,
 
         -- Display & Layer Toggles
         showLabels          = cfg.showLabels,
         showGrid            = cfg.showGrid,
         showNPCs            = cfg.showNPCs,
         showPCs             = cfg.showPCs,
-        showPCNames         = cfg.showPCNames,
         showGroup           = cfg.showGroup,
         showRaid            = cfg.showRaid,
         showPets            = cfg.showPets,
@@ -500,8 +472,6 @@ local function saveConfig(silent)
         zFilterMode         = cfg.zFilterMode,
         zDepthFading        = cfg.zDepthFading,
         zFilterRange        = cfg.zFilterRange,
-        zFilterBelow        = cfg.zFilterBelow,
-        zFilterAbove        = cfg.zFilterAbove,
 
         -- Visual Geometry
         lineThickness       = cfg.lineThickness,
@@ -556,13 +526,11 @@ local function loadConfig()
             viewport.zoom = math.max(viewport.minZoom, math.min(viewport.maxZoom, zVal))
         end
         if cData.followPlayer ~= nil then cfg.followPlayer = (cData.followPlayer == true) end
-        if cData.followHotkey ~= nil then cfg.followHotkey = (cData.followHotkey == true) end
 
         if cData.showLabels ~= nil then cfg.showLabels = (cData.showLabels == true) end
         if cData.showGrid ~= nil then cfg.showGrid = (cData.showGrid == true) end
         if cData.showNPCs ~= nil then cfg.showNPCs = (cData.showNPCs == true) end
         if cData.showPCs ~= nil then cfg.showPCs = (cData.showPCs == true) end
-        if cData.showPCNames ~= nil then cfg.showPCNames = (cData.showPCNames == true) end
         if cData.showGroup ~= nil then cfg.showGroup = (cData.showGroup == true) end
         if cData.showRaid ~= nil then cfg.showRaid = (cData.showRaid == true) end
         if cData.showPets ~= nil then cfg.showPets = (cData.showPets == true) end
@@ -590,8 +558,6 @@ local function loadConfig()
         end
         if cData.zDepthFading ~= nil then cfg.zDepthFading = (cData.zDepthFading == true) end
         if cData.zFilterRange ~= nil then cfg.zFilterRange = tonumber(cData.zFilterRange) or 45 end
-        cfg.zFilterBelow = math.max(0, tonumber(cData.zFilterBelow) or cfg.zFilterRange)
-        cfg.zFilterAbove = math.max(0, tonumber(cData.zFilterAbove) or cfg.zFilterRange)
 
         if cData.lineThickness ~= nil then cfg.lineThickness = tonumber(cData.lineThickness) or 1.0 end
         if cData.npcNodeRadius ~= nil then cfg.npcNodeRadius = tonumber(cData.npcNodeRadius) or 4.5 end
@@ -1823,30 +1789,13 @@ end
 
 local Z_FILTER_MODE_OPTIONS = {
     '1: Auto-Z (Smart Floor Isolation)',
-    '2: Manual Window (Lower / Upper)',
+    '2: Manual Window (± Range Slider)',
     '3: Disabled (Show All Elevations)',
 }
 
 -- ============================================================================
 -- SMART AUTO-Z & FLOOR DETECTION ENGINE
 -- ============================================================================
-function plugin.drawManualHeightInputs(suffix)
-    ImGui.PushItemWidth(65)
-    local below, cb = ImGui.InputInt('Lower##ZBelow' .. suffix, cfg.zFilterBelow, 0, 0)
-    if ImGui.IsItemHovered() then ImGui.SetTooltip('%s', 'Distance below player Z. Editing enables manual Z filtering.') end
-    ImGui.SameLine()
-    local above, ca = ImGui.InputInt('Upper##ZAbove' .. suffix, cfg.zFilterAbove, 0, 0)
-    if ImGui.IsItemHovered() then ImGui.SetTooltip('%s', 'Distance above player Z. Editing enables manual Z filtering.') end
-    ImGui.PopItemWidth()
-    if cb or ca then
-        cfg.zFilterBelow = math.max(0, below)
-        cfg.zFilterAbove = math.max(0, above)
-        cfg.zFilterMode = 2
-        state.dirtySettings = true
-        state.dirtySettingsTime = mq.gettime()
-    end
-end
-
 local function updateSmartFloorBounds(pX, pY, pZ)
     local sf = state.smartFloor
     local now = mq.gettime()
@@ -1854,19 +1803,19 @@ local function updateSmartFloorBounds(pX, pY, pZ)
 
     -- Mode 2: Manual Window
     if cfg.zFilterMode == 2 then
-        local below, above = cfg.zFilterBelow, cfg.zFilterAbove
-        sf.minZ = effZ - below
-        sf.maxZ = effZ + above
+        local r = cfg.zFilterRange or 45
+        sf.minZ = effZ - r
+        sf.maxZ = effZ + r
         sf.activeZ = effZ
         -- The label only shows whole yards: rebuild it when the rounded Z,
         -- range or peek offset actually change instead of every call.
         local zRound = math.floor(effZ + 0.5)
-        if sf.manualZ ~= zRound or sf.manualBelow ~= below or sf.manualAbove ~= above or sf.manualOff ~= sf.overrideOffset then
-            sf.manualZ, sf.manualBelow, sf.manualAbove, sf.manualOff = zRound, below, above, sf.overrideOffset
+        if sf.manualZ ~= zRound or sf.manualR ~= r or sf.manualOff ~= sf.overrideOffset then
+            sf.manualZ, sf.manualR, sf.manualOff = zRound, r, sf.overrideOffset
             if sf.overrideOffset ~= 0 then
-                sf.floorLabel = string.format('Manual: Z %d (-%d/+%dyd, %+d)', zRound, below, above, sf.overrideOffset)
+                sf.floorLabel = string.format('Manual: Z %d (±%dyd, %+d)', zRound, r, sf.overrideOffset)
             else
-                sf.floorLabel = string.format('Manual: Z %d (-%d/+%dyd)', zRound, below, above)
+                sf.floorLabel = string.format('Manual: Z %d (±%dyd)', zRound, r)
             end
         end
         sf.isMultiFloor = true
@@ -2253,32 +2202,6 @@ local function fetchZoneNPCs()
     return out, total
 end
 
--- Fetch nearby player characters independently from NPCs. Exclude the local
--- player, who already has a dedicated map marker. Group members are drawn by
--- the existing group overlay, so exclude those when that overlay is enabled.
-local function fetchZonePCs()
-    if not cfg.showPCs then return {} end
-    local out, seen = {}, {}
-    local okCount, count = pcall(function() return mq.TLO.SpawnCount('pc')() end)
-    local limit = math.min(tonumber(count) or 0, 250)
-    local okMe, myId = pcall(function() return mq.TLO.Me.ID() end)
-    myId = (okMe and tonumber(myId)) or 0
-    for i = 1, limit do
-        local okSp, sp = pcall(function() return mq.TLO.NearestSpawn(i, 'pc') end)
-        if not okSp or not sp or not sp() then break end
-        local okData, id, name, x, y, z, level, hp = pcall(function()
-            return tonumber(sp.ID()), sp.CleanName(), tonumber(sp.X()), tonumber(sp.Y()), tonumber(sp.Z()),
-                tonumber(sp.Level()) or 0, tonumber(sp.PctHPs()) or 0
-        end)
-        if okData and id and id > 0 and id ~= myId and not seen[id]
-            and type(name) == 'string' and name ~= '' and x and y then
-            seen[id] = true
-            out[#out + 1] = { id = id, name = name, x = x, y = y, z = z or 0, level = level, pctHPs = hp }
-        end
-    end
-    return out
-end
-
 -- Rolling Line-of-Sight refresh: walks spawns.allNPCs from the saved cursor,
 -- re-raycasting at most `budget` stale entries (older than LOS_STALE_MS, or
 -- all of them when forceAll). Runs every tick; never on the draw thread.
@@ -2326,7 +2249,6 @@ local function scanZoneSpawns(forceComplete)
 
     local npcs, total = fetchZoneNPCs()
     spawns.allNPCs = npcs
-    spawns.allPCs = fetchZonePCs()
     spawns.totalCount = total
     if #npcs == 0 then
         spawns.filteredNPCs = {}
@@ -2396,15 +2318,14 @@ local function scanZoneSpawns(forceComplete)
         for g = 1, grpCount do
             local okMem, mem = pcall(function() return mq.TLO.Group.Member(g) end)
             if okMem and mem and mem() then
-                local okMData, mName, mX, mY, mZ, mHp, mId, mLevel = pcall(function()
-                    return mem.CleanName(), mem.X(), mem.Y(), mem.Z(), mem.PctHPs(), mem.ID(), mem.Level()
+                local okMData, mName, mX, mY, mZ, mHp = pcall(function()
+                    return mem.CleanName(), mem.X(), mem.Y(), mem.Z(), mem.PctHPs()
                 end)
                 if okMData and mX and mY then
                     groupList[#groupList + 1] = {
                         name = mName or ('Group ' .. g),
                         x = mX, y = mY, z = mZ or 0,
                         pctHPs = mHp or 100,
-                        id = tonumber(mId) or 0, level = tonumber(mLevel) or 0,
                     }
                 end
             end
@@ -2438,9 +2359,7 @@ local function resetZoneRuntimeState()
     state.hoveredMobId = 0
     state.scanChunk.losIdx = 1
     spawns.allNPCs = {}
-    spawns.allPCs = {}
     spawns.filteredNPCs = {}
-    spawns.groupMembers = {}
 end
 
 -- ============================================================================
@@ -2687,7 +2606,7 @@ local function DrawMapCanvas(availW, availH)
 
     local zoomBtnSize = 28
     local zoomPanelW = (state.viewMode == 'ATLAS') and 250 or 255
-    local zoomPanelH = (state.viewMode == 'LIVE') and 104 or 72
+    local zoomPanelH = 72
     local zoomX = cX + availW - zoomPanelW - 10
     local zoomY = cY + availH - zoomPanelH - 10
 
@@ -3032,54 +2951,12 @@ local now = mq.gettime()
 
     local isAtlasRemote = (state.viewMode == 'ATLAS' and state.atlasZoneShort ~= '' and state.atlasZoneShort:lower() ~= state.currentZoneShort:lower())
     local hoveredMob = nil
-    local hoveredPC = nil
-    local doubleClickedPC = nil
 
     if isAtlasRemote then
         local aName = (state.atlasSelectedZone and state.atlasSelectedZone.name) or state.atlasZoneShort
         drawList:AddText(ImVec2(cX + 12, cY + 12), ImGui.GetColorU32(1.0, 0.8, 0.25, 0.95), string.format('[ATLAS VIEW] %s (%s)', aName, state.atlasZoneShort))
         drawList:AddText(ImVec2(cX + 12, cY + 28), ImGui.GetColorU32(0.65, 0.72, 0.82, 0.8), 'Entity tracking inactive for remote zone. Click "Return to Live" on toolbar to track character.')
     else
-        -- Draw other player characters, separate from NPCs and the local player.
-        if cfg.showPCs then
-            local pcCol = ImGui.GetColorU32(1.0, 0.0, 1.0, 1.0)
-            local groupNames = {}
-            if cfg.showGroup then
-                for _, gm in ipairs(spawns.groupMembers) do
-                    groupNames[string.lower(gm.name or '')] = true
-                end
-            end
-            for _, pc in ipairs(spawns.allPCs) do
-                if not groupNames[string.lower(pc.name)] then
-                    local alpha, visible = getZAlphaMultiplier(pc.z, sf.minZ, sf.maxZ)
-                    if visible and alpha > 0.01 then
-                        local sx, sy = worldToScreen(pc.x, pc.y, cX, cY, availW, availH)
-                        if sx >= cX and sx <= cX + availW and sy >= cY and sy <= cY + availH then
-                            local color = (alpha >= 0.999) and pcCol or ImGui.GetColorU32(1.0, 0.0, 1.0, alpha)
-                            drawList:AddCircleFilled(ImVec2(sx, sy), 5.0, color, 0)
-                            drawList:AddCircle(ImVec2(sx, sy), 6.0, ImGui.GetColorU32(0, 0, 0, 0.85), 0, 1.0)
-                            if cfg.showPCNames then
-                                drawList:AddText(ImVec2(sx + 7, sy - 6), ImGui.GetColorU32(1.0, 0.55, 0.0, alpha), pc.name)
-                            end
-                            if isHovered then
-                                local dx, dy = mousePos.x - sx, mousePos.y - sy
-                                if dx * dx + dy * dy <= 81 then
-                                    hoveredPC = pc
-                                    drawList:AddCircle(ImVec2(sx, sy), 9.0, pcCol, 0, 2.0)
-                                    if ImGui.IsMouseClicked(0) then
-                                        actionQueue.pendingTargetId = pc.id
-                                    end
-                                    if ImGui.IsMouseDoubleClicked(0) and (pc.id or 0) > 0 then
-                                        doubleClickedPC = pc
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-
         -- Draw Group Members
         if cfg.showGroup then
             local grpCol = ImGui.GetColorU32(0.20, 0.90, 0.80, 1.0)
@@ -3088,29 +2965,6 @@ local now = mq.gettime()
                 if sx >= cX and sx <= cX + availW and sy >= cY and sy <= cY + availH then
                     drawList:AddCircleFilled(ImVec2(sx, sy), 4.5, grpCol, 0)
                     drawList:AddText(ImVec2(sx + 6, sy - 6), grpCol, gm.name)
-                    if isHovered then
-                        local dx, dy = mousePos.x - sx, mousePos.y - sy
-                        if dx * dx + dy * dy <= 81 then
-                            -- Use the live PC spawn record for accurate tooltip data
-                            -- when available, otherwise fall back to group data.
-                            local groupPC = gm
-                            for _, pc in ipairs(spawns.allPCs or {}) do
-                                if (gm.id > 0 and pc.id == gm.id)
-                                    or string.lower(pc.name or '') == string.lower(gm.name or '') then
-                                    groupPC = pc
-                                    break
-                                end
-                            end
-                            hoveredPC = groupPC
-                            drawList:AddCircle(ImVec2(sx, sy), 9.0, grpCol, 0, 2.0)
-                            if ImGui.IsMouseClicked(0) and (groupPC.id or 0) > 0 then
-                                actionQueue.pendingTargetId = groupPC.id
-                            end
-                            if ImGui.IsMouseDoubleClicked(0) and (groupPC.id or 0) > 0 then
-                                doubleClickedPC = groupPC
-                            end
-                        end
-                    end
                 end
             end
         end
@@ -3197,19 +3051,6 @@ local now = mq.gettime()
             end
         end
 
-        -- Double-clicking a PC or group member uses the same queued
-        -- spawn navigation as double-clicking an NPC. The single click
-        -- still targets, and entity clicks do not trigger ground navigation.
-        if doubleClickedPC then
-            actionQueue.pendingTargetId = doubleClickedPC.id
-            actionQueue.pendingNavId = doubleClickedPC.id
-            state.activeNavSpawnId = doubleClickedPC.id
-            state.activeNavLoc = nil
-            state.activeNavCommandTime = mq.gettime()
-            state.statusMsg = string.format('Navigating to PC: %s (ID: %d)',
-                doubleClickedPC.name or 'Unknown', doubleClickedPC.id)
-        end
-
         -- Process Clicked NPC Actions
         if doubleClickedMob then
             actionQueue.pendingTargetId = doubleClickedMob.id
@@ -3224,7 +3065,7 @@ local now = mq.gettime()
         end
 
         -- Ground Click-to-Move Navigation (Double-click or Ctrl+Left click on empty terrain)
-        if isHovered and not hoveredMob and not hoveredPC and not isOverFloorPill and not isOverZoomWidget then
+        if isHovered and not hoveredMob and not isOverFloorPill and not isOverZoomWidget then
             if ImGui.IsMouseDoubleClicked(0) or (ImGui.IsMouseClicked(0) and hasCtrl) then
                 local clickX, clickY = screenToWorld(mousePos.x, mousePos.y, cX, cY, availW, availH)
                 actionQueue.pendingNavLoc = { y = clickY, x = clickX, z = playerZ }
@@ -3241,7 +3082,7 @@ local now = mq.gettime()
         -- Draw Active Destination / Waypoint Marker & Path Line
         local navRecentlyTriggered = state.activeNavCommandTime and ((mq.gettime() - state.activeNavCommandTime) < 5000)
         local hasPendingNav = (actionQueue.pendingNavLoc ~= nil) or (actionQueue.pendingNavId > 0)
-        local shouldDrawNav = cfg.showNavLine and (targetId > 0 or isNavActive or navRecentlyTriggered or hasPendingNav or state.activeNavLoc ~= nil or (state.activeNavSpawnId and state.activeNavSpawnId > 0))
+        local shouldDrawNav = cfg.showNavLine and (isNavActive or navRecentlyTriggered or hasPendingNav or state.activeNavLoc ~= nil or (state.activeNavSpawnId and state.activeNavSpawnId > 0))
 
         if shouldDrawNav then
             local meX, meY = playerX, playerY
@@ -3456,12 +3297,10 @@ local now = mq.gettime()
 
             ImGui.SameLine()
             local fp, cfp = ImGui.Checkbox('Follow##CanvasFollowCheck', cfg.followPlayer)
-            if cfp then cfg.followPlayer = fp; state.dirtySettings = true; state.dirtySettingsTime = mq.gettime() end
+            if cfp then cfg.followPlayer = fp end
             if ImGui.IsItemHovered() then ImGui.SetTooltip('%s', 'Auto-follow player location while moving') end
 
-            plugin.drawManualHeightInputs("Canvas")
-
-            -- Row 3: Center Me, POIs Drawer, Stop Nav
+            -- Row 2: Center Me, POIs Drawer, Stop Nav
             if ImGui.Button('Center Me##CanvasCenterMe', ImVec2(80, 26)) then
                 local okX, meX = pcall(function() return mq.TLO.Me.X() end)
                 local okY, meY = pcall(function() return mq.TLO.Me.Y() end)
@@ -3607,19 +3446,6 @@ local now = mq.gettime()
     ImGui.PopStyleColor(2)
 
 
-
-    -- PC hover details, using the same map tooltip interaction as NPCs.
-    if hoveredPC then
-        local pc = hoveredPC
-        local dist = math.sqrt((pc.x - playerX)^2 + (pc.y - playerY)^2 + (pc.z - playerZ)^2)
-        local tt = string.format(
-            'Name: %s (PC)\nLevel: %d\n' ..
-            'Distance: %.1f yds  |  Z-Diff: %.1f yds\n' ..
-            'HP: %d%%  |  Spawn ID: %d\n\n[Left-Click] Target',
-            pc.name, pc.level or 0, dist,
-            math.abs(pc.z - playerZ), pc.pctHPs or 0, pc.id)
-        ImGui.SetTooltip('%s', tt)
-    end
 
     -- Hover Tooltip for NPC
     if hoveredMob then
@@ -4456,23 +4282,11 @@ local function DrawSettingsTab()
     ImGui.TextColored(0.3, 0.8, 1.0, 1.0, 'Entity & Visual Options')
     ImGui.Separator()
 
-    local fh, cfh = ImGui.Checkbox('Shift+F toggles Follow##FollowHotkeyCheck', cfg.followHotkey == true)
-    if cfh then cfg.followHotkey = fh; applyFollowHotkey(); state.dirtySettings = true; state.dirtySettingsTime = mq.gettime() end
-    if ImGui.IsItemHovered() then
-        ImGui.SetTooltip('Bind Shift+F to toggle map Follow (loads MQ2CustomBinds). This replaces any Shift+F bind you already have. /triunemapfollow works either way.')
-    end
-
     local sn, csn = ImGui.Checkbox('Show NPCs on Map##ShowNPCCheck', cfg.showNPCs)
     if csn then cfg.showNPCs = sn; state.dirtySettings = true; state.dirtySettingsTime = mq.gettime() end
     ImGui.SameLine()
     local sg, csg = ImGui.Checkbox('Show Group Members##ShowGrpCheck', cfg.showGroup)
     if csg then cfg.showGroup = sg; state.dirtySettings = true; state.dirtySettingsTime = mq.gettime() end
-
-    local spc, cspc = ImGui.Checkbox('Show PCs on Map##ShowPCCheck', cfg.showPCs)
-    if cspc then cfg.showPCs = spc; state.dirtySettings = true; state.dirtySettingsTime = mq.gettime() end
-    ImGui.SameLine()
-    local spcn, cspcn = ImGui.Checkbox('Show PC Name Labels on Map##ShowPCNamesCheck', cfg.showPCNames)
-    if cspcn then cfg.showPCNames = spcn; state.dirtySettings = true; state.dirtySettingsTime = mq.gettime() end
 
     local snn, csnn = ImGui.Checkbox('Show NPC Name Labels on Map##ShowNpcNamesCheck', cfg.showNPCNames)
     if csnn then cfg.showNPCNames = snn; state.dirtySettings = true; state.dirtySettingsTime = mq.gettime() end
@@ -4547,7 +4361,10 @@ local function DrawSettingsTab()
     elseif cfg.zFilterMode == 2 then
         local df, cdf = ImGui.Checkbox('Smooth Alpha Depth Fading##ZDepthFadeCheck', cfg.zDepthFading)
         if cdf then cfg.zDepthFading = df; state.dirtySettings = true; state.dirtySettingsTime = mq.gettime() end
-        plugin.drawManualHeightInputs("Settings")
+        ImGui.PushItemWidth(250)
+        local zRangeVal, zChanged = ImGui.SliderInt('Manual Z Window (± yards)##ZRangeSlider', cfg.zFilterRange, 10, 250)
+        if zChanged then cfg.zFilterRange = zRangeVal; state.dirtySettings = true; state.dirtySettingsTime = mq.gettime() end
+        ImGui.PopItemWidth()
     else
         ImGui.TextDisabled('Z-filtering disabled. All vertical floors and elevations are rendered.')
     end
@@ -4638,12 +4455,7 @@ local function DrawTriuneMapUI()
     local zoneDisplay = (state.viewMode == 'ATLAS') and string.format('Atlas: %s', (state.atlasSelectedZone and state.atlasSelectedZone.name) or state.atlasZoneShort) or state.currentZoneName
     local title = string.format('Triune Map v%s — %s###TriuneMapMainWindow', VERSION, zoneDisplay)
     core.preBeginWindow('map')
-    if state.minimizeRequest ~= nil then
-        ImGui.SetNextWindowCollapsed(state.minimizeRequest, ImGuiCond.Always)
-        state.minimizeRequest = nil
-    end
     local open, draw = ImGui.Begin(title, ctrl.show_map, core.windowFlags and core.windowFlags('map', windowFlags) or windowFlags)
-    state.collapsed = ImGui.IsWindowCollapsed()
 
     if not open then
         ctrl.show_map = false
@@ -4757,7 +4569,6 @@ local function initialize()
     -- Config first: the saved custom base path decides where scanMapFolders
     -- looks, and the saved folder name is applied once the scan has run.
     loadConfig()
-    applyFollowHotkey()
     scanMapFolders()
     applySavedMapFolder()
     scanMapFiles()
@@ -4940,15 +4751,6 @@ local function tick()
     end
 end
 
--- Shift+F map follow shortcut. MQ2CustomBinds routes the key to the
--- registered Lua slash command even when the map window is closed.
-local function toggleMapFollow()
-    cfg.followPlayer = not cfg.followPlayer
-    state.dirtySettings = true
-    state.dirtySettingsTime = mq.gettime()
-    print('[Triune Map] Follow ' .. (cfg.followPlayer and 'enabled' or 'disabled') .. ' (Shift+F)')
-end
-
 -- ============================================================================
 -- Plugin lifecycle
 -- ============================================================================
@@ -4956,8 +4758,6 @@ function plugin.onInit(coreApi)
     core = coreApi
     refresh()
     cachedCharKey = nil
-    pcall(function() mq.unbind('/triunemapfollow') end)
-    mq.bind('/triunemapfollow', toggleMapFollow)
     if ctrl and ctrl.show_map == nil then ctrl.show_map = false end
     -- Map files / atlas are loaded lazily the first time the window opens so
     -- the core start-up is not delayed by scanning the maps folder.
@@ -4965,7 +4765,6 @@ function plugin.onInit(coreApi)
 end
 
 function plugin.onDestroy()
-    pcall(function() mq.unbind('/triunemapfollow') end)
     if initialized then saveConfig(true) end
     -- A later onInit (character swap) must reload this character's map config.
     initialized = false
@@ -5013,26 +4812,11 @@ end
 
 -- /ac map | mapui | triunemap | track | tracker | trackui | zone toggles the
 -- window (was: /lua run triune_map). `track` variants open on the NPC Tracker tab.
-function plugin.onCommand(cmd, args)
+function plugin.onCommand(cmd)
     if cmd ~= 'map' and cmd ~= 'mapui' and cmd ~= 'triunemap' and cmd ~= 'track' and cmd ~= 'tracker' and cmd ~= 'trackui' and cmd ~= 'zone' then
         return false
     end
     refresh()
-    if args and tostring(args[2] or ''):lower() == 'minimize' then
-        local sub = tostring(args[3] or ''):lower()
-        if sub == 'on' then state.minimizeRequest = true
-        elseif sub == 'off' then state.minimizeRequest = false
-        elseif sub == '' then
-            local current = state.minimizeRequest
-            if current == nil then current = state.collapsed end
-            state.minimizeRequest = not current
-        else print('Usage: /ac map minimize [on|off]'); return true end
-        if not ctrl.show_map then
-            ctrl.show_map = true
-            core.saveLoadout(true)
-        end
-        return true
-    end
     ctrl.show_map = not ctrl.show_map
     if ctrl.show_map and (cmd == 'track' or cmd == 'tracker' or cmd == 'trackui') then
         state.requestedTab = 3
@@ -5043,7 +4827,6 @@ function plugin.onCommand(cmd, args)
 end
 
 plugin.help = {
-    '  \ag/ac map minimize [on|off]\ax - Collapse or expand the map window',
     '  \ag/ac map | track | zone\ax - Toggle the 2D Map, Zone Atlas & NPC Tracker window',
 }
 
