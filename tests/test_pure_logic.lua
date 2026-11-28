@@ -183,8 +183,8 @@ local function loadFunc(src, funcName, env)
             loadFunc(src, 'singleConditionMet', e)
         end
     end
-    if sandbox.faceFastPrefix == nil then
-        sandbox.faceFastPrefix = function() local c = sandbox.ctrl; return (type(c) == 'table' and c.face_nolook) and '/face fast nolook' or '/face fast' end
+    if sandbox.runtime.faceFastPrefix == nil then
+        sandbox.runtime.faceFastPrefix = function() local c = sandbox.ctrl; return (type(c) == 'table' and c.face_nolook) and '/face fast nolook' or '/face fast' end
     end
     setfenv(chunk, sandbox)
 

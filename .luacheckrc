@@ -11,6 +11,7 @@ max_line_length = false
 -- Globals the scripts assign (DATA is the shared game-data table)
 globals = {
     "DATA",
+    "NEWER_BEHAVIOR_OPTIONS", -- triune.lua: Settings -> Newer Behaviors option list
 }
 
 -- Read-only globals (can be read but not assigned)

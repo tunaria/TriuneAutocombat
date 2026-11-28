@@ -2259,7 +2259,7 @@ end
 local function fetchZonePCs()
     if not cfg.showPCs then return {} end
     local out, seen = {}, {}
-    local okCount, count = pcall(function() return mq.TLO.SpawnCount('pc')() end)
+    local _, count = pcall(function() return mq.TLO.SpawnCount('pc')() end)
     local limit = math.min(tonumber(count) or 0, 250)
     local okMe, myId = pcall(function() return mq.TLO.Me.ID() end)
     myId = (okMe and tonumber(myId)) or 0
