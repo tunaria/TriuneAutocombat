@@ -63,6 +63,7 @@ Everything below is built in. Open them from the buttons on the main window's he
 | Pets | main window tab | Control a pet for each of up to four classes: attack, back off, hold, taunt, and the server's `#petcmd` commands. |
 | Target & Player HUD | `/ac hud` | Compact unit frames for you, your target and your pets. |
 | Group | `/ac group` | Replacement group window with vitals, roles and click-to-target. |
+| Box Status | header button | One row per boxed character: zone, level, exp, AA, HP, mana, and what each one is doing. Click another box's name to bring that client forward. |
 | XTarget | `/ac xtar` | Replacement extended target window with HP, aggro and distance. |
 | Effects & Songs | `/ac eff` | Your buffs and songs with time left. |
 | Spell Gem Bar | `/ac gems` | Replacement spell bar with recast timers and spell sets. |
@@ -189,6 +190,6 @@ A plugin is one Lua file in `lua/tac/` that returns a table with an `id`, a `nam
 
 ## Version
 
-Current version: **3.6.1**
+Current version: **3.6.1-glyph16.1**
 
 See [CHANGELOG.md](CHANGELOG.md) for what changed in each release.

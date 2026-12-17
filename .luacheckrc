@@ -25,6 +25,7 @@ read_globals = {
     "ImGuiStyleVar",
     "ImGuiTableFlags",
     "ImGuiTableColumnFlags",
+    "ImGuiTableBgTarget",
     "ImGuiSelectableFlags",
     "ImGuiWindowFlags",
     "ImGuiTreeNodeFlags",

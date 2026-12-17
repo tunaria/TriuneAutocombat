@@ -4,6 +4,14 @@ Short, human-readable notes for each release. The GitHub release page is built
 from the entry that matches the tag (`v3.0` -> `## 3.0`). The full, detailed
 history of every change stays in [CHANGELOG.md](CHANGELOG.md).
 
+## 3.6.1-glyph16.1
+
+Glyph16 build of 3.6.1. Drop-in update for a Glyph16 MacroQuest folder. Triune `main` is unchanged.
+
+- **Spell Gems:** a class whose book is not loaded no longer shows "has no spells". Each gestalt class keeps the last book seen for it.
+- **Memorize:** a spell scribed on another class book turns the spellbook to that class, then memorizes. A client with no class tabs is unchanged.
+- **Box Status:** a roster of your boxes with the zone each one is in.
+
 ## 3.6.1
 
 Fix for 3.6 on older MacroQuest builds.

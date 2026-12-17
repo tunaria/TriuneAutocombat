@@ -35,7 +35,7 @@ local mq                = require('mq')
 local ImGui             = require('ImGui')
 local scriptDir         = debug.getinfo(1, "S").source:match("@?(.*[/\\])") or "./"
 package.path            = scriptDir .. "?.lua;" .. package.path
-local VERSION           = '3.6.1'
+local VERSION           = '3.6.1-glyph16.1'
 local open              = true
 -- File-backed diagnostic logger. Hooked into print() right away so every
 -- chat line from here on (core and plugins) is captured in its ring buffer;
@@ -4265,6 +4265,13 @@ function runtime.tryMem(slot, spellName, bypassCheck)
     -- skips the scribed pre-check in callers; without a book slot there is
     -- nothing to click, so it aborts here too.
     local bookSlot = runtime.getSpellBookSlot(spellName)
+    -- One class book is loaded at a time on Glyph. Turn to the book that
+    -- has this spell, then the click path and /mem below run unchanged.
+    -- No class tabs (Triune): the helper returns nil and the messages stand.
+    if not bookSlot and runtime.findSpellAcrossClassBooks then
+        bookSlot = runtime.findSpellAcrossClassBooks(spellName, slot)
+    end
+    if bookSlot == false then return false end
     if not bookSlot then
         if bypassCheck then
             print(string.format('\ay[Triune]\ax Could not find "%s" in your spellbook -- nothing memorized.', cleanName))
@@ -4436,6 +4443,13 @@ function runtime.tryMem(slot, spellName, bypassCheck)
 
     -- Confirm the spell is scribed before changing any gem.
     local bookSlot = runtime.getSpellBookSlot(spellName)
+    -- One class book is loaded at a time on Glyph. Turn to the book that
+    -- has this spell, then the click path and /mem below run unchanged.
+    -- No class tabs (Triune): the helper returns nil and the messages stand.
+    if not bookSlot and runtime.findSpellAcrossClassBooks then
+        bookSlot = runtime.findSpellAcrossClassBooks(spellName, slot)
+    end
+    if bookSlot == false then return false end
     if not bookSlot then
         if bypassCheck then
             print(string.format('\ay[Triune]\ax Could not find "%s" in your spellbook -- nothing memorized.', cleanName))
@@ -4524,6 +4538,459 @@ local function lookupSpells(abbr)
         end
     end
     return {}
+end
+
+-- Glyph (and other gestalt clients) keep only one class in Me.Book at a time.
+-- The gem picker used to treat "not in the book right now" as "this class has
+-- no spells", so Dru / Shm / Nec took turns showing the melee empty state
+-- while the other books were unloaded. Remember each class from the last
+-- snapshot that actually belonged to it, and until a class has been seen,
+-- list that class from the database instead of calling it spell-less.
+runtime.rememberClassBooks = function(snap)
+    if not snap or not snap.map or not snap.map.list then return end
+    if not myClasses or #myClasses == 0 then return end
+    if snap.ownerSig == snap.sig then return end
+
+    local ownerKey = table.concat(myClasses, ',')
+    local index = runtime.spellOwnerIndex
+    if not index or index.key ~= ownerKey then
+        local owners = {}
+        for _, cls in ipairs(myClasses) do
+            if not runtime.PURE_MELEE[cls] and not runtime.PURE_MELEE[cls:upper()] then
+                for _, row in ipairs(lookupSpells(cls)) do
+                    local norm = normalizeSpellName(row[1])
+                    if norm ~= '' then
+                        local t = owners[norm]
+                        if not t then
+                            t = {}
+                            owners[norm] = t
+                        end
+                        local seen = false
+                        for _, c in ipairs(t) do
+                            if c == cls then
+                                seen = true
+                                break
+                            end
+                        end
+                        if not seen then t[#t + 1] = cls end
+                    end
+                end
+            end
+        end
+        index = { key = ownerKey, owners = owners }
+        runtime.spellOwnerIndex = index
+    end
+
+    local uniqueHits = {}
+    for _, entry in ipairs(snap.map.list) do
+        local o = index.owners[entry.norm]
+        if o and #o == 1 then
+            uniqueHits[o[1]] = (uniqueHits[o[1]] or 0) + 1
+        end
+    end
+
+    local present = {}
+    for cls, n in pairs(uniqueHits) do
+        if n >= 1 then present[#present + 1] = cls end
+    end
+    snap.ownerClasses = {}
+    for _, cls in ipairs(present) do snap.ownerClasses[cls] = true end
+
+    -- No class-unique spell in this book (empty, still loading, or not our
+    -- data). Leave every remembered book alone and try again on the next
+    -- different snapshot.
+    if #present == 0 then
+        snap.ownerSig = snap.sig
+        return
+    end
+
+    local function addNameKeys(set, name)
+        set[name] = true
+        set[name:lower()] = true
+        local cleaned = cleanSpellName(name):lower()
+        if cleaned ~= '' then set[cleaned] = true end
+        local norm = normalizeSpellName(name)
+        if norm ~= '' then set[norm] = true end
+    end
+
+    runtime.scribedByClass = runtime.scribedByClass or {}
+    local changed = false
+    local function commit(cls, set, count)
+        local prev = runtime.scribedByClass[cls]
+        if prev and prev.sig == snap.sig then return end
+        -- A short read (book swap mid-scan, or the other class's book) must
+        -- not wipe a fuller list we already captured for this class.
+        if prev and count < math.floor((prev.count or 0) * 0.6) then return end
+        runtime.scribedByClass[cls] = { set = set, count = count, sig = snap.sig }
+        changed = true
+    end
+
+    if #present == 1 then
+        local set, count = {}, 0
+        for _, entry in ipairs(snap.map.list) do
+            addNameKeys(set, entry.name)
+            count = count + 1
+        end
+        commit(present[1], set, count)
+    else
+        for _, cls in ipairs(present) do
+            local set, count = {}, 0
+            for _, entry in ipairs(snap.map.list) do
+                local o = index.owners[entry.norm]
+                if o then
+                    for _, c in ipairs(o) do
+                        if c == cls then
+                            addNameKeys(set, entry.name)
+                            count = count + 1
+                            break
+                        end
+                    end
+                end
+            end
+            commit(cls, set, count)
+        end
+    end
+    if changed then runtime.scribedGen = (runtime.scribedGen or 0) + 1 end
+    snap.ownerSig = snap.sig
+end
+
+-- True when `nm` should stay in the scribed gem list for `abbr`.
+-- A class whose book has never been loaded still passes, so the row shows
+-- the database list instead of "has no spells".
+runtime.spellIsScribedForClass = function(nm, abbr)
+    if not nm or nm == '' then return false end
+    local function inSet(set)
+        if not set then return false end
+        local strNm = tostring(nm)
+        if set[strNm] or set[strNm:lower()] then return true end
+        local cleaned = cleanSpellName(strNm):lower()
+        if cleaned ~= '' and set[cleaned] then return true end
+        local norm = normalizeSpellName(strNm)
+        if norm ~= '' and set[norm] then return true end
+        return false
+    end
+    local rec = runtime.scribedByClass and runtime.scribedByClass[abbr]
+    if rec and inSet(rec.set) then return true end
+    local snap = runtime.bookSnapshot
+    if snap and snap.ownerClasses and snap.ownerClasses[abbr] and isScribed(nm) then
+        return true
+    end
+    if not rec then return true end
+    return false
+end
+
+-- Glyph's spellbook window has TSC_SBW_Tabs (one page per gestalt class).
+-- The profile array Me.Book only holds the open class, so a paladin spell
+-- while the bard book is showing never reaches /mem or the click path.
+-- This turns the book to a class that has the spell and returns its slot.
+-- The caller then memorizes exactly as before. A client with no such tab
+-- box (Triune) returns nil and the caller keeps its own "scribe it first"
+-- message. false means stop: already told the player why.
+runtime.findSpellAcrossClassBooks = function(spellName, gemSlot)
+    if not spellName or spellName == '' then return nil end
+
+    -- TabCount is nil when the child does not exist (Triune). A closed
+    -- book still has the control, so this must not depend on visibility.
+    -- Return before any message, delay, or /book so that client is unchanged.
+    local function classTabCount()
+        local n = nil
+        pcall(function()
+            n = mq.TLO.Window('SpellBookWnd').Child('TSC_SBW_Tabs').TabCount()
+        end)
+        return tonumber(n)
+    end
+    local tabCount = classTabCount()
+    if not tabCount or tabCount < 2 then return nil end
+
+    if mq.TLO.Me.Combat() or (runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat()) then
+        print(string.format('\ay[Triune]\ax Cannot memorize in combat: %s', cleanSpellName(spellName)))
+        return false
+    end
+    if mq.TLO.Me.Moving() then
+        print(string.format('\ay[Triune]\ax Stand still to memorize %s.', cleanSpellName(spellName)))
+        return false
+    end
+    local casting = false
+    pcall(function() casting = mq.TLO.Window('CastingWindow').Open() end)
+    if casting then
+        print('\ay[Triune]\ax Finish scribing or memorizing before turning the spellbook.')
+        return false
+    end
+
+    local function canonClass(c)
+        if not c or c == '' then return nil end
+        local map = {
+            PAL = 'Pal', PALADIN = 'Pal', MNK = 'Mnk', MONK = 'Mnk',
+            BRD = 'Brd', BARD = 'Brd', CLR = 'Clr', CLERIC = 'Clr',
+            DRU = 'Dru', DRUID = 'Dru', SHM = 'Shm', SHAMAN = 'Shm',
+            NEC = 'Nec', NECROMANCER = 'Nec', WIZ = 'Wiz', WIZARD = 'Wiz',
+            MAG = 'Mag', MAGICIAN = 'Mag', ENC = 'Enc', ENCHANTER = 'Enc',
+            SHD = 'SK', SK = 'SK', ['SHADOW KNIGHT'] = 'SK', SHADOWKNIGHT = 'SK',
+            WAR = 'War', WARRIOR = 'War', ROG = 'Rog', ROGUE = 'Rog',
+            RNG = 'Rng', RANGER = 'Rng', BST = 'Bst', BEASTLORD = 'Bst',
+            BER = 'Ber', BERSERKER = 'Ber',
+        }
+        return map[tostring(c):upper()]
+    end
+
+    local function tabClass(text)
+        if not text or text == '' or text == 'NULL' then return nil end
+        local s = tostring(text):lower()
+        s = s:gsub('^%*+%s*%d+%s*%-%s*', '')
+        local long = {
+            { 'shadow knight', 'SK' }, { 'shadowknight', 'SK' },
+            { 'necromancer', 'Nec' }, { 'enchanter', 'Enc' }, { 'magician', 'Mag' },
+            { 'berserker', 'Ber' }, { 'beastlord', 'Bst' }, { 'paladin', 'Pal' },
+            { 'warrior', 'War' }, { 'shaman', 'Shm' }, { 'cleric', 'Clr' },
+            { 'druid', 'Dru' }, { 'wizard', 'Wiz' }, { 'ranger', 'Rng' },
+            { 'monk', 'Mnk' }, { 'rogue', 'Rog' }, { 'bard', 'Brd' },
+        }
+        for _, pair in ipairs(long) do
+            if s:find(pair[1], 1, true) then return pair[2] end
+        end
+        local short = {
+            pal = 'Pal', mnk = 'Mnk', brd = 'Brd', clr = 'Clr', dru = 'Dru',
+            shm = 'Shm', nec = 'Nec', wiz = 'Wiz', mag = 'Mag', enc = 'Enc',
+            sk = 'SK', shd = 'SK', war = 'War', rog = 'Rog', rng = 'Rng',
+            bst = 'Bst', ber = 'Ber',
+        }
+        for token in s:gmatch('[%a]+') do
+            if short[token] then return short[token] end
+        end
+        return nil
+    end
+
+    local function spellOwnedBy(cls)
+        local want = normalizeSpellName(spellName)
+        local clean = cleanSpellName(spellName):lower()
+        local raw = tostring(spellName):lower()
+        for _, row in ipairs(lookupSpells(cls)) do
+            local n = type(row) == 'table' and row[1] or nil
+            if type(n) == 'string' then
+                if n:lower() == raw or cleanSpellName(n):lower() == clean
+                    or (want ~= '' and normalizeSpellName(n) == want) then
+                    return true
+                end
+            end
+        end
+        return false
+    end
+
+    local function isMelee(cls)
+        if not cls then return false end
+        return runtime.PURE_MELEE[cls] or runtime.PURE_MELEE[tostring(cls):upper()] or false
+    end
+
+    -- Rank 1: the gem's own class. Rank 2: another loadout class that can
+    -- scribe this spell. Unlabeled tabs stay in the list so "Class 1"
+    -- still gets tried. A labeled melee tab has no spellbook.
+    local ownerRank = {}
+    local preferred = nil
+    if loadout and type(loadout.gems) == 'table' then
+        local want = normalizeSpellName(spellName)
+        local clean = cleanSpellName(spellName):lower()
+        local raw = tostring(spellName):lower()
+        local fallback = nil
+        for _, g in pairs(loadout.gems) do
+            if type(g) == 'table' and g.spell and g.cls then
+                local gs = tostring(g.spell)
+                local match = gs:lower() == raw or cleanSpellName(gs):lower() == clean
+                    or (want ~= '' and normalizeSpellName(gs) == want)
+                if match then
+                    local c = canonClass(g.cls) or g.cls
+                    if gemSlot and tonumber(g.gem) == tonumber(gemSlot) then
+                        preferred = c
+                        break
+                    end
+                    if not fallback then fallback = c end
+                end
+            end
+        end
+        if not preferred then preferred = fallback end
+    end
+    if preferred and not isMelee(preferred) then ownerRank[preferred] = 1 end
+    for _, cls in ipairs(myClasses or {}) do
+        local c = canonClass(cls) or cls
+        if not isMelee(c) and not isMelee(cls) and spellOwnedBy(cls) then
+            if not ownerRank[c] then ownerRank[c] = 2 end
+        end
+    end
+
+    local function currentIndex()
+        local n = 0
+        pcall(function()
+            n = tonumber(mq.TLO.Window('SpellBookWnd').Child('TSC_SBW_Tabs').CurrentTabIndex()) or 0
+        end)
+        return n
+    end
+
+    local function tabText(index)
+        local text = nil
+        pcall(function()
+            text = mq.TLO.Window('SpellBookWnd').Child('TSC_SBW_Tabs').Tab(index).Text()
+        end)
+        if not text or text == '' or text == 'NULL' then return '' end
+        return tostring(text)
+    end
+
+    local function collectTabs(current)
+        local ranked = {}
+        for i = 1, tabCount do
+            if i ~= current then
+                local label = tabText(i)
+                local cls = tabClass(label)
+                -- Melee tabs last: a paladin label is tried first and a hit
+                -- returns before a monk tab is opened. An unlabeled or
+                -- mislabeled page is still tried.
+                local rank = 3
+                if cls and isMelee(cls) then
+                    rank = 4
+                elseif cls and ownerRank[cls] then
+                    rank = ownerRank[cls]
+                elseif not cls or not next(ownerRank) then
+                    rank = 2
+                end
+                ranked[#ranked + 1] = { index = i, label = label, rank = rank }
+            end
+        end
+        table.sort(ranked, function(a, b)
+            if a.rank ~= b.rank then return a.rank < b.rank end
+            return a.index < b.index
+        end)
+        return ranked
+    end
+
+    local current = currentIndex()
+    local ranked = collectTabs(current)
+    if #ranked == 0 then return nil end
+
+    local wasOpen = false
+    pcall(function() wasOpen = mq.TLO.Window('SpellBookWnd').Open() and true or false end)
+    local openedByUs = false
+    if not wasOpen then
+        mq.cmd('/book')
+        local t = 0
+        while t < 2500 do
+            local open = false
+            pcall(function() open = mq.TLO.Window('SpellBookWnd').Open() and true or false end)
+            if open then break end
+            mq.delay(100)
+            t = t + 100
+            if mq.TLO.Me.Combat() or (runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat()) then
+                mq.cmd('/book 0')
+                print(string.format('\ay[Triune]\ax Memorization interrupted: %s', cleanSpellName(spellName)))
+                return false
+            end
+        end
+        local open = false
+        pcall(function() open = mq.TLO.Window('SpellBookWnd').Open() and true or false end)
+        openedByUs = open and true or false
+    end
+
+    local function bookHead()
+        local parts = {}
+        for _, n in ipairs({ 1, 8, 16, 32, 64 }) do
+            local name = ''
+            pcall(function() name = mq.TLO.Me.Book(n).Name() end)
+            if not name or name == '' or name == 'NULL' or name == 'nil' then name = '' end
+            parts[#parts + 1] = tostring(name)
+        end
+        return table.concat(parts, '|')
+    end
+
+    local function headReady(head)
+        return type(head) == 'string' and head ~= '' and not head:match('^[|]+$')
+    end
+
+    local function cleanup(restore)
+        if restore and current > 0 and currentIndex() ~= current then
+            mq.cmdf('/notify SpellBookWnd TSC_SBW_Tabs tabselect %d', current)
+            local waited = 0
+            while waited < 1500 do
+                mq.delay(100)
+                waited = waited + 100
+                if currentIndex() == current then break end
+                if mq.TLO.Me.Combat() or (runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat()) then
+                    break
+                end
+            end
+        end
+        if openedByUs then
+            local still = false
+            pcall(function() still = mq.TLO.Window('SpellBookWnd').Open() end)
+            if still then mq.cmd('/book 0') end
+        end
+    end
+
+    local function stopped(why)
+        cleanup(true)
+        if why == 'busy' then
+            print('\ay[Triune]\ax Finish scribing or memorizing before turning the spellbook.')
+        else
+            print(string.format('\ay[Triune]\ax Memorization interrupted: %s', cleanSpellName(spellName)))
+        end
+        return false
+    end
+
+    -- The server answers a tab change with a new spell book (often 1-2s,
+    -- and the client gives up at 10s). A book that actually changes returns
+    -- as soon as its head is steady. The full wait is only a tab that never
+    -- updates.
+    local function waitForBook(before)
+        local prev, stable = nil, 0
+        local waited = 0
+        while waited < 7000 do
+            mq.delay(100)
+            waited = waited + 100
+            if mq.TLO.Me.Combat() or (runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat()) then
+                return 'aggro'
+            end
+            local busy = false
+            pcall(function() busy = mq.TLO.Window('CastingWindow').Open() end)
+            if busy then return 'busy' end
+            local head = bookHead()
+            if headReady(head) and head == prev then
+                stable = stable + 1
+                if stable >= 2 and head ~= before then return 'changed' end
+            elseif headReady(head) then
+                prev = head
+                stable = 0
+            end
+        end
+        local head = bookHead()
+        if headReady(head) and head ~= before then return 'changed' end
+        return 'timeout'
+    end
+
+    local nowTab = currentIndex()
+    if nowTab > 0 and nowTab ~= current then
+        current = nowTab
+        ranked = collectTabs(current)
+    end
+    if #ranked == 0 then
+        cleanup(false)
+        return nil
+    end
+
+    for _, tab in ipairs(ranked) do
+        if mq.TLO.Me.Combat() or (runtime.hasDowntimeAggroThreat and runtime.hasDowntimeAggroThreat()) then
+            return stopped('aggro')
+        end
+        local shown = tab.label ~= '' and tab.label or 'another class'
+        print(string.format('\ay[Triune]\ax Turning the spellbook to %s for "%s".', shown, cleanSpellName(spellName)))
+        local before = bookHead()
+        mq.cmdf('/notify SpellBookWnd TSC_SBW_Tabs tabselect %d', tab.index)
+        local result = waitForBook(before)
+        if result == 'aggro' or result == 'busy' then return stopped(result) end
+        if result == 'changed' or currentIndex() == tab.index then
+            runtime.invalidateBookSnapshot()
+            local found = runtime.getSpellBookSlot(spellName)
+            if found then return found end
+        end
+    end
+
+    cleanup(true)
+    return nil
 end
 
 local function clearFilteredSpellsCache()
@@ -4800,12 +5267,18 @@ local function filteredSpells(abbr)
     local now = os.clock()
     local scribedOnly = ctrl and ctrl.scribed_only or false
 
+    -- Attribute the live book before the cache check so a class-book swap
+    -- drops a list that was built for the previous book.
+    runtime.rememberClassBooks(runtime.getBookSnapshot())
+    local scribedGen = runtime.scribedGen or 0
+
     runtime.filteredSpellsCache = runtime.filteredSpellsCache or {}
     local cached = runtime.filteredSpellsCache[abbr]
     if cached and (now - cached.time) < 2.0
         and cached.lvlMin == lvlMin
         and cached.lvlMax == lvlMax
-        and cached.scribedOnly == scribedOnly then
+        and cached.scribedOnly == scribedOnly
+        and cached.scribedGen == scribedGen then
         return cached.names, cached.lookup
     end
 
@@ -4814,7 +5287,7 @@ local function filteredSpells(abbr)
     for _, row in ipairs(src) do
         local nm, lv, bene, dbKind = row[1], row[2], row[3], row[4]
         if not isDisciplineSpell(abbr, nm) then
-            if lv >= lvlMin and lv <= lvlMax and (not scribedOnly or isScribed(nm)) then
+            if lv >= lvlMin and lv <= lvlMax and (not scribedOnly or runtime.spellIsScribedForClass(nm, abbr)) then
                 local kind = mapTLOCategoryToKind(nil, nm)
                 if not kind or kind == 'other' then kind = dbKind or 'other' end
                 local label       = KIND_LABEL[kind]
@@ -4840,7 +5313,8 @@ local function filteredSpells(abbr)
         time = now,
         lvlMin = lvlMin,
         lvlMax = lvlMax,
-        scribedOnly = scribedOnly
+        scribedOnly = scribedOnly,
+        scribedGen = scribedGen
     }
     return names, lookup
 end
@@ -8595,6 +9069,7 @@ function runtime.initPluginManager()
             'auto_accept.lua',
             'floating_damage.lua',
             'hud_group.lua',
+            'hud_boxes.lua',
             'hud_effects.lua',
             'hud_xtarget.lua',
             'hud_cooldowns.lua',
@@ -10587,7 +11062,7 @@ function UI.drawGemTabHeader(gemsTable)
         clearFilteredSpellsCache()
     end
     if ImGui.IsItemHovered() then
-        ImGui.SetTooltip('Only show spells in your spellbook. Turn off to browse all.')
+        ImGui.SetTooltip('Only show spells scribed in the spellbook. A class whose book is not loaded keeps the last book seen for that class, or the full list until that book has been seen. Turn off to browse all.')
     end
 
     ImGui.SameLine(); ImGui.TextDisabled('| Rebuff:')
