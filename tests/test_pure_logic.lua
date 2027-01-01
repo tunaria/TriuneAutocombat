@@ -18653,7 +18653,7 @@ end)()
         Open = function() return wnd.open end,
         Text = function() return wnd.title end,
         DoClose = function() wnd.closed = wnd.closed + 1; wnd.open = false end,
-        Child = function() return { Text = function() return '' end } end,
+        Child = function() wnd.childReads = (wnd.childReads or 0) + 1; return { Text = function() return '' end } end,
     }, { __call = function() return wnd.open end })
     core.mq.TLO.Window = function() return wndTLO end
     core.mq.TLO.Me = { Level = function() return 39 end, Gem = function() return setmetatable({}, { __call = function() return 3 end }) end, Book = function() return setmetatable({}, { __call = function() return 12 end }) end }
@@ -18673,6 +18673,10 @@ end)()
     plugin.watchSpellWindow()
     assert_eq(wnd.closed, 2, 'Suite 103: a new spell in the open window is swapped too')
     assert_eq(#plugin.state.popouts, 2, 'Suite 103: second card')
+    wnd.open, wnd.title = true, 'Spell Display Window'
+    plugin.watchSpellWindow()
+    assert_eq(wnd.closed, 2, 'Suite 103: a generic title keeps the game window')
+    assert_eq(wnd.childReads or 0, 0, 'Suite 103: the description is never read (a long one ends the client)')
     plugin.state.spellWindow = false
     wnd.open, wnd.title = true, 'Complete Heal'
     plugin.watchSpellWindow()

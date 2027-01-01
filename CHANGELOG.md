@@ -1,6 +1,9 @@
 # Triune AutoCombat Change Log
 
 
+## 2027-01-01
+- Fixed the client closing when a spell with a very long description is opened while the Spell Info replacement is on. The script no longer reads the description text, only the window title.
+
 ## 2026-11-28
 - Fixed the script ending ("attempt to call field 'X'") on the first mouse click with the group window open on older MacroQuest builds. On those builds the group window FG buttons turn themselves off and say so once in chat.
 
