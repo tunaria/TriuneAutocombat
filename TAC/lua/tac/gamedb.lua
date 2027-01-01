@@ -3728,21 +3728,21 @@ local function watchSpellWindow()
         W.lastKey = nil
         return
     end
-    local open, title, stml = false, nil, nil
+    -- Never read SDW_SpellDescription here. MacroQuest copies that text into a 2048 byte buffer with strcpy_s, and a
+    -- longer description ends the client. pcall cannot catch it. Without a spell name in the title, the game window stays.
+    local open, title = false, nil
     pcall(function()
         local w = mq.TLO.Window('SpellDisplayWindow')
         if not (w and w.Open and w.Open() == true) then return end
         open = true
         title = w.Text and w.Text() or nil
-        local d = w.Child and w.Child('SDW_SpellDescription')
-        if d and d.Text then stml = d.Text() end
     end)
     if not open then
         W.wasOpen = false
         W.lastKey = nil
         return
     end
-    local name = spellWindowName(title, stml)
+    local name = spellWindowName(title)
     local key = name or '?'
     if W.wasOpen and key == W.lastKey then return end
     W.wasOpen = true
