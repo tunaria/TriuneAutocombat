@@ -88,6 +88,11 @@ Everything below is built in. Open them from the buttons on the main window's he
 
 Each of these is a plugin in `lua/tac/`. Turn them on or off under **Settings -> Plugins**.
 
+**Depot Filter** is a separate script you run once per character. It changes your loot rules for tradeskill items to
+**Depot**, including items you were selling, banking or destroying, and backs up your old list first. Open the NMS loot window
+(`/nmsloot`), press **Save**, type `/lua run depotfilter`, then press **Reload** right away. Looting, zoning or camping
+before Reload puts the old rules back. Full guide and undo steps: [docs/depotfilter.md](docs/depotfilter.md).
+
 **Group cures and buffs over Box Network:** update both `lua/triune.lua` and `lua/tac/boxnet.lua`
 on the support character and each boxed recipient, enable **Box Network**, and
 restart TAC on each character. Keep the MacroQuest launcher running; this uses
@@ -165,6 +170,7 @@ All paths are inside your MacroQuest folder.
 | `config/triune_chat_<Name>.lua` | Chat Windows layout and colours, per character. |
 | `Logs/TAC/triune_*.log` | Diagnostic logs (when Log To File is on), `/ac dump` files and the Chat Windows logs. TAC creates the folder if it is missing. Log files from older versions stay in `Logs/`. |
 | `lua/triune.lua` | The bot itself. |
+| `lua/depotfilter.lua` | Depot Filter, run with `/lua run depotfilter`. |
 | `lua/tac/*.lua` | The plugins listed above. Drop your own `.lua` plugin here and it loads. |
 | `resources/gamedb/` | The offline game database (in both release zips). |
 | `resources/MQ2Nav/` | Zone navmeshes (full release only). |
