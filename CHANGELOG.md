@@ -1,6 +1,11 @@
 # Triune AutoCombat Change Log
 
 
+## 2027-01-01
+- Added Depot Filter (`/lua run depotfilter`), a one-time script that changes a character's loot rules for tradeskill items to Depot, so they need not be set by hand.
+  - It edits the client's own loot list after backing it up, and changes nothing on a client without the Depot loot action.
+  - Unset entries and "Keep N, then Depot" rules stay as they are.
+
 ## 2026-11-28
 - Fixed the script ending ("attempt to call field 'X'") on the first mouse click with the group window open on older MacroQuest builds. On those builds the group window FG buttons turn themselves off and say so once in chat.
 

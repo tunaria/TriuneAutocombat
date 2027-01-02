@@ -82,6 +82,7 @@ enforces this. To change the look, edit `UI.pushTheme` only.
 | File | Role |
 |---|---|
 | `TAC/lua/triune.lua` | Core: main window UI and theme, loadout, combat loop, persistence, plugin manager. Entry point (`/lua run triune`). |
+| `TAC/lua/depotfilter.lua` | Standalone one-shot script, not a plugin: sets tradeskill loot rules to Depot in the client's NMS loot list. |
 | `TAC/lua/tac/triune_log.lua` | Library module (`require('tac.triune_log')`), not a plugin: leveled logger, print() tee, diagnostic dump. |
 | `TAC/lua/tac/auto_aa.lua` | Auto AA: priority purchasing through the AA window, Fireworks cap spender, Auto AA window. |
 | `TAC/lua/tac/auto_accept.lua` | Auto-accept group / trade / expedition invites from whitelisted, group or guild players. |

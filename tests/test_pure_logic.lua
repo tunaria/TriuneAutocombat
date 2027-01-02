@@ -22930,6 +22930,83 @@ do
     assert_true(src:find("mq.imgui.init('TriuneGroupForeground', runtime.groupForegroundMouse)", 1, true) ~= nil, 'Suite 122: the frame callback is the protected function')
 end
 
+-- ---------------------------------------------------------------------------
+-- Suite 123: depotfilter.lua (standalone script: tradeskill loot rules -> Depot)
+-- ---------------------------------------------------------------------------
+do
+    local fh = assert(io.open('TAC/lua/depotfilter.lua', 'r'))
+    local src = fh:read('*a')
+    fh:close()
+    local LIST = 'C:\\EQ\\NMSLoot\\Tester_LootList.ini'
+
+    -- Runs the real file against an in-memory disk. Returns the disk and what it printed.
+    local function run(disk, failWrite)
+        local said = {}
+        local env = setmetatable({
+            require = function()
+                return { TLO = { Me = { CleanName = function() return 'Tester' end },
+                                 EverQuest = { Path = function() return 'C:\\EQ' end } } }
+            end,
+            print = function(line) said[#said + 1] = line end,
+            os = { date = function() return 'STAMP' end },
+            io = { open = function(path, mode)
+                if mode == 'rb' then
+                    if not disk[path] then return nil end
+                    return { read = function() return disk[path] end, close = function() end }
+                end
+                if failWrite and path:find(failWrite, 1, true) then return nil end
+                return { write = function(_, data) disk[path] = data end, close = function() end }
+            end },
+        }, { __index = _G })
+        local chunk = assert(loadstring(src, '@depotfilter.lua'))
+        setfenv(chunk, env)
+        chunk()
+        return disk, table.concat(said, '\n')
+    end
+
+    local before = table.concat({
+        '[Settings]', 'AutoDepot=false', '[Rules]',
+        'Spider Silk=Sell|782|13041',
+        'Silk Swatch=Keep|823|16482|2|Bank',
+        'Bear Meat=Keep|817|13404|5 Depot|Bank',
+        'Small Piece of Ore=Unset|1135|10500',
+        'Cloth Cap=Sell|639|1001',
+        '', '[Filters]', 'chips=Keep', '' }, '\r\n')
+    local after = table.concat({
+        '[Settings]', 'AutoDepot=true', '[Rules]',
+        'Spider Silk=Depot|782|13041',
+        'Silk Swatch=Depot|823|16482',
+        'Bear Meat=Keep|817|13404|5 Depot|Bank',
+        'Small Piece of Ore=Unset|1135|10500',
+        'Cloth Cap=Sell|639|1001',
+        '', '[Filters]', 'chips=Keep', '' }, '\r\n')
+    local BACKUP = LIST .. '.before_depot_STAMP'
+
+    local disk, said = run({ [LIST] = before })
+    assert_eq(disk[LIST], after, 'Suite 123: tradeskill rules become Depot, the rest stays')
+    assert_eq(disk[BACKUP], before, 'Suite 123: the old list is backed up')
+    assert_true(said:find('2 rules now go to the Depot', 1, true) ~= nil, 'Suite 123: says how many rules changed')
+    assert_true(said:find('Press Reload', 1, true) ~= nil, 'Suite 123: tells the player to press Reload')
+
+    disk, said = run({ [LIST] = after })
+    assert_eq(disk[LIST], after, 'Suite 123: a second run changes nothing')
+    assert_nil(disk[BACKUP], 'Suite 123: a second run makes no backup')
+    assert_true(said:find('Nothing to do', 1, true) ~= nil, 'Suite 123: a second run says so')
+
+    local old = before:gsub('AutoDepot=false\r\n', '')
+    disk, said = run({ [LIST] = old })
+    assert_eq(disk[LIST], old, 'Suite 123: a client without the Depot keeps its list')
+    assert_nil(disk[BACKUP], 'Suite 123: a client without the Depot gets no backup')
+    assert_true(said:find('Nothing changed', 1, true) ~= nil, 'Suite 123: a client without the Depot is told')
+
+    disk = run({ [LIST] = before }, 'before_depot')
+    assert_eq(disk[LIST], before, 'Suite 123: no backup, no change')
+
+    disk, said = run({})
+    assert_nil(next(disk), 'Suite 123: no list, nothing written')
+    assert_true(said:find('press Save', 1, true) ~= nil, 'Suite 123: no list, told to press Save')
+end
+
 print(string.format('\n=== Results: %d passed, %d failed ===', pass, fail))
 if fail > 0 then
     print('\nFailures:')
